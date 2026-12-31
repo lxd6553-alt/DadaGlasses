@@ -15,9 +15,9 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
     enum State: String {
         case idle = "待机中（点击下方开启通话）"
         case connecting = "正在连接达达..."
-        case listening = "聆听中 · 直接开口说话"
+        case listening = "聆听中 · 请直接说话"
         case thinking = "达达思考中..."
-        case speaking = "达达回复中 · 可随时插嘴打断"
+        case speaking = "达达播报中（防回声已开启）"
         case error = "连接异常"
     }
 
@@ -44,6 +44,10 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
     private let targetMicFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
     private var audioConverter: AVAudioConverter?
     private var audioGraphReady = false
+
+    private let playLock = NSLock()
+    private var activePlaybackBuffers = 0
+    private var muteMicUntil = Date.distantPast
 
     private var currentAssistantBubbleId: UUID?
     private var pendingToolArgs: [String: (name: String, args: String)] = [:]
@@ -141,6 +145,10 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
         isSessionActive = false
         isReceiving = false
         isWsReady = false
+        playLock.lock()
+        activePlaybackBuffers = 0
+        muteMicUntil = Date.distantPast
+        playLock.unlock()
         wsTask?.cancel(with: .normalClosure, reason: nil)
         wsTask = nil
         stopAudioEngine()
@@ -149,7 +157,7 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
         currentAssistantBubbleId = nil
     }
 
-    // MARK: - AVAudioEngine 全双工（16kHz 蓝牙麦采集 + 24kHz 流式边下边播）
+    // MARK: - AVAudioEngine 全双工（苹果硬件回声消除 + 防自激播报闭麦）
     private func startAudioEngine() throws {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker])
@@ -158,13 +166,16 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
         try session.setActive(true, options: .notifyOthersOnDeactivation)
         refreshAudioRouteInfo()
 
+        let inputNode = audioEngine.inputNode
+        // 开启苹果 FaceTime 级底层硬件回声消除 + 降噪（必须在读取 outputFormat 和 prepare 之前！）
+        try? inputNode.setVoiceProcessingEnabled(true)
+
         if !audioGraphReady {
             audioEngine.attach(playerNode)
             audioEngine.connect(playerNode, to: audioEngine.mainMixerNode, format: playbackFormat)
             audioGraphReady = true
         }
 
-        let inputNode = audioEngine.inputNode
         let hwFormat = inputNode.outputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 else {
             throw NSError(domain: "DadaAudio", code: -1, userInfo: [NSLocalizedDescriptionKey: "麦克风未就绪，请检查蓝牙连接"])
@@ -192,6 +203,15 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
 
     private func processMicBuffer(_ buffer: AVAudioPCMBuffer) {
         guard isSessionActive, isWsReady, wsTask != nil, let converter = audioConverter else { return }
+
+        // 双保险防自激：达达正在播报或刚说完 0.55 秒内暂停上传麦克风，彻底根治自己打断自己！
+        playLock.lock()
+        let echoGuarded = (activePlaybackBuffers > 0) || (Date() < muteMicUntil)
+        playLock.unlock()
+        if echoGuarded {
+            DispatchQueue.main.async { self.micLevel = 0 }
+            return
+        }
 
         let ratio = targetMicFormat.sampleRate / buffer.format.sampleRate
         let outFrames = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
@@ -247,10 +267,37 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
         if !playerNode.isPlaying && audioEngine.isRunning {
             playerNode.play()
         }
-        playerNode.scheduleBuffer(buf, completionHandler: nil)
+
+        playLock.lock()
+        activePlaybackBuffers += 1
+        muteMicUntil = Date().addingTimeInterval(0.6)
+        playLock.unlock()
+
+        playerNode.scheduleBuffer(buf, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            guard let self = self else { return }
+            self.playLock.lock()
+            self.activePlaybackBuffers = max(0, self.activePlaybackBuffers - 1)
+            let finishedAll = (self.activePlaybackBuffers == 0)
+            if finishedAll {
+                self.muteMicUntil = Date().addingTimeInterval(0.55)
+            }
+            self.playLock.unlock()
+
+            if finishedAll {
+                DispatchQueue.main.async {
+                    if self.isSessionActive && self.state == .speaking {
+                        self.state = .listening
+                    }
+                }
+            }
+        }
     }
 
     private func interruptPlayback() {
+        playLock.lock()
+        activePlaybackBuffers = 0
+        muteMicUntil = Date.distantPast
+        playLock.unlock()
         playerNode.stop()
         if audioEngine.isRunning {
             playerNode.play()
@@ -366,8 +413,9 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
                 "instructions": instructions,
                 "turn_detection": [
                     "type": "server_vad",
-                    "threshold": 0.5,
-                    "silence_duration_ms": 600
+                    "threshold": 0.68,
+                    "prefix_padding_ms": 300,
+                    "silence_duration_ms": 700
                 ],
                 "tools": tools
             ]
@@ -425,11 +473,21 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
                 self.state = .listening
             }
 
+        case "response.created":
+            // 达达即将开口前提前闭麦防回声，绝不录回自己声音
+            playLock.lock()
+            muteMicUntil = Date().addingTimeInterval(0.8)
+            playLock.unlock()
+
         case "input_audio_buffer.speech_started":
-            // 真正的全双工随时打断！你一开口立刻闭嘴听你说
-            interruptPlayback()
-            DispatchQueue.main.async {
-                self.state = .listening
+            playLock.lock()
+            let stillSpeaking = (activePlaybackBuffers > 0) || (Date() < muteMicUntil)
+            playLock.unlock()
+            if !stillSpeaking {
+                interruptPlayback()
+                DispatchQueue.main.async {
+                    self.state = .listening
+                }
             }
 
         case "input_audio_buffer.speech_stopped":
@@ -477,9 +535,14 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
             }
 
         case "response.done":
+            playLock.lock()
+            let stillPlaying = (activePlaybackBuffers > 0)
+            playLock.unlock()
             DispatchQueue.main.async {
                 self.currentAssistantBubbleId = nil
-                if self.isSessionActive { self.state = .listening }
+                if self.isSessionActive && !stillPlaying {
+                    self.state = .listening
+                }
             }
 
         case "error":
