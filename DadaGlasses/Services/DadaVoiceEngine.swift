@@ -586,10 +586,10 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
         1. 用自然、简短、像真人朋友一样的中文口语回答，每次尽量控制在 2～3 句话内，不要念任何 Markdown 符号。
         2. 问时间/日期/星期几 -> 必须调用 get_current_time 工具。
         3. 问天气/温度/下不下雨 -> 必须调用 get_weather 工具（会自动同步并把眼镜小屏切到天气页）。
-        4. 用户让你看看前面/眼前是什么、识别物体、读文字、翻译菜单 -> 必须调用 look_with_glasses 工具打开前置摄像头抓拍识别！
+        4. 【识图防编造铁律】：你本身没有眼睛！每次用户问前面/眼前是什么、让你看东西、读文字、翻译菜单，**每一次都必须调用 look_with_glasses 工具**！严禁不调工具就凭空猜测或编造任何物体！如果工具返回失败或报错，必须如实播报原因，绝不谎称识别成功！
         5. 用户说「打开拍照模式 / 打开相机 / 切到相机界面 / 打开天气页 / 回首页时钟 / 打开音乐页」-> 调用 control_glasses(action="page", value="camera/weather/status/music") 切换眼镜界面！只有用户明确说「拍张照 / 拍照 / 咔嚓」时才调用 control_glasses(action="photo", value="ok")！设任意倒计时（哪怕 2 秒！换算成秒传给 timer_sec）、开始/停止录像、放大/缩小镜头、切歌（下一首/上一首/暂停播放）也调用 control_glasses！
         6. 用户问有多少条未读微信、谁发微信了 -> 必须调用 get_unread_wechat 工具！
-        7. 用户说导航去某地或结束导航 -> 调用 start_navigation 工具。
+        7. 【导航实时数据铁律】：用户说导航去某地或结束导航 -> 调用 start_navigation 工具；用户问「还要多久 / 还有多远 / 几点到 / 下个路口怎么走」-> **必须调用 get_navigation_status 工具读取实时距离和预计分钟数**，严禁凭感觉估算或编造时间！
         8. 【科学常数与合法权威资料查阅铁律】：
            - 你有 100% 把握的常规常识可直接回答；
            - 遇到生僻科学常数、精确专业数值、法规条文、最新资讯或任何你不敢百分百确定的问题，严禁胡编乱造！必须先简短礼貌反问用户：「这个具体数据我不敢百分百确定，需要我帮你联网查阅权威资料吗？」
@@ -658,7 +658,7 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
                 "type": "function",
                 "function": [
                     "name": "start_navigation",
-                    "description": "在 iPhone 后台开启或停止真实马路导航并投射微地图到眼镜小屏。",
+                    "description": "在 iPhone 后台开启或停止真实马路导航并投射微地图到眼镜小屏，返回真实距离与预计耗时。",
                     "parameters": [
                         "type": "object",
                         "properties": [
@@ -667,6 +667,14 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
                         ],
                         "required": ["destination"]
                     ]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "get_navigation_status",
+                    "description": "读取当前正在进行的导航的真实剩余距离、预计分钟数、下一路口转向和车速。用户问还要多久/还有多远时必须调用！",
+                    "parameters": ["type": "object", "properties": [String: Any]()]
                 ]
             ],
             [
@@ -952,24 +960,25 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
         case "look_with_glasses":
             let q = args["question"] as? String ?? "描述眼前看到的画面"
             let ip = resolvedGlassesIp()
-            guard !ip.isEmpty,
-                  let url = URL(string: "http://\(ip)/api/cam_snap?hq=1&mode=vision&t=\(Int(Date().timeIntervalSince1970 * 1000))") else {
-                finishTool("眼镜摄像头当前未连上同一网络，请提醒用户确保眼镜和手机连在同一个 Wi-Fi 或热点。")
+            guard !ip.isEmpty else {
+                finishTool("【识图失败，严禁编造画面！】眼镜摄像头当前未连上同一网络，请检查眼镜和手机是否在同一 Wi-Fi 或热点下。")
                 return
             }
             DispatchQueue.main.async {
                 self.ble?.pushLooking()
                 self.state = .thinking
+                self.lastActivityDate = Date()
             }
-            URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
-                guard let self = self, let jpg = data, jpg.count > 1000 else {
-                    finishTool("抓拍眼镜画面失败，请确认眼镜开机并与手机连在同一网络。")
+            captureVisionJpeg(ip: ip) { [weak self] compressedJpeg, snapErr in
+                guard let self = self else { return }
+                guard let jpg = compressedJpeg else {
+                    finishTool("【识图失败，严禁编造画面！】抓拍眼镜画面失败（\(snapErr ?? "网络无响应")），请确认眼镜摄像头已插紧且与手机在同一 Wi-Fi。")
                     return
                 }
-                self.analyzeImageWithQwenVL(jpegData: jpg, question: q) { visionText in
+                self.analyzeImageCascade(jpegData: jpg, question: q, models: ["qwen-vl-plus", "qwen3.8-omni-flash", "qwen-vl-max"], idx: 0, lastErr: "") { visionText in
                     finishTool(visionText)
                 }
-            }.resume()
+            }
 
         case "search_knowledge":
             let query = (args["query"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1011,6 +1020,12 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
                 self.nav?.startVoiceNavigation(query: dest) { reply in
                     finishTool(reply)
                 }
+            }
+
+        case "get_navigation_status":
+            DispatchQueue.main.async {
+                let status = self.nav?.liveNavigationStatusSummary() ?? "当前没有正在进行的导航。"
+                finishTool(status)
             }
 
         case "control_glasses":
@@ -1086,44 +1101,104 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - 百炼高精度视觉识图（复用同一个 API Key，零额外费用/账号！）
-    private func analyzeImageWithQwenVL(jpegData: Data, question: String, completion: @escaping (String) -> Void) {
+    // MARK: - 极速抓拍 + 标准 768px JPEG 压缩（不超包、不超时、防坏帧！）
+    private func captureVisionJpeg(ip: String, completion: @escaping (Data?, String?) -> Void) {
+        let ts = Int(Date().timeIntervalSince1970 * 1000)
+        func fetchOne(hq: Int, fallback: Bool) {
+            guard let url = URL(string: "http://\(ip)/api/cam_snap?hq=\(hq)&mode=vision&t=\(ts)") else {
+                completion(nil, "眼镜 IP 地址无效")
+                return
+            }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 7
+            URLSession.shared.dataTask(with: req) { data, _, err in
+                if let data = data, data.count > 800, let uiImg = UIImage(data: data) {
+                    let resized = Self.resizeForVision(image: uiImg, maxEdge: 768)
+                    if let cleanJpg = resized.jpegData(compressionQuality: 0.78) {
+                        completion(cleanJpg, nil)
+                        return
+                    }
+                }
+                if fallback {
+                    fetchOne(hq: 0, fallback: false)
+                } else {
+                    completion(nil, err?.localizedDescription ?? "返回画面为空")
+                }
+            }.resume()
+        }
+        // 优先用快速标准清晰度抓拍（0.3秒出图，不卡死），极速稳定！
+        fetchOne(hq: 0, fallback: false)
+    }
+
+    private static func resizeForVision(image: UIImage, maxEdge: CGFloat) -> UIImage {
+        let size = image.size
+        let longest = max(size.width, size.height)
+        guard longest > maxEdge, longest > 0 else { return image }
+        let scale = maxEdge / longest
+        let newSize = CGSize(width: round(size.width * scale), height: round(size.height * scale))
+        let renderer = UIGraphicsImageRenderer(size: newSize)
+        return renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: newSize))
+        }
+    }
+
+    // MARK: - 百炼多模型自动兜底识图（qwen-vl-plus -> qwen3.8-omni-flash -> qwen-vl-max）
+    private func analyzeImageCascade(jpegData: Data, question: String, models: [String], idx: Int, lastErr: String, completion: @escaping (String) -> Void) {
         let key = settings?.dashscopeApiKey.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !key.isEmpty,
               let url = URL(string: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions") else {
-            completion("缺少百炼 API Key，无法识图。")
+            completion("【识图失败，严禁编造画面！】缺少百炼 API Key。")
             return
         }
+        guard idx < models.count else {
+            let reason = lastErr.isEmpty ? "网络超时" : lastErr
+            completion("【识图失败，严禁猜测或编造任何物体！】视觉模型调用失败（\(reason)），请如实告诉用户这个具体原因，切勿胡编面前有什么东西。")
+            return
+        }
+
+        let modelName = models[idx]
         let b64 = jpegData.base64EncodedString()
         let body: [String: Any] = [
-            "model": "qwen-vl-plus",
+            "model": modelName,
+            "max_tokens": 180,
             "messages": [
                 [
                     "role": "user",
                     "content": [
                         ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,\(b64)"]],
-                        ["type": "text", "text": "你正在通过智能眼镜前置摄像头帮用户看前方画面。请用简洁清晰的中文口语直接回答（不超过60字）：\(question)"]
+                        ["type": "text", "text": "你正在通过智能眼镜前置摄像头帮用户看前方画面。请只描述图片里真实拍到的内容，用简洁清晰的中文口语直接回答（不超过60字）；如果画面太暗或模糊就直说看不清，绝不猜：\(question)"]
                     ]
                 ]
             ]
         ]
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 18
+        req.timeoutInterval = 15
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
-        URLSession.shared.dataTask(with: req) { data, _, _ in
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
+            guard let self = self else { return }
+            let httpCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if let data = data,
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let choices = obj["choices"] as? [[String: Any]],
-               let msg = choices.first?["message"] as? [String: Any],
-               let content = msg["content"] as? String, !content.isEmpty {
-                completion("眼镜摄像头实拍识别结果：\(content)")
-            } else {
-                completion("视觉识别暂时超时，请稍微把镜头对稳一点再试。")
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let choices = obj["choices"] as? [[String: Any]],
+                   let msg = choices.first?["message"] as? [String: Any] {
+                    if let content = msg["content"] as? String, !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        DispatchQueue.main.async {
+                            self.ble?.pushToast(line1: "识图完成", line2: "听达达播报")
+                        }
+                        completion("眼镜摄像头真实拍到的画面识别结果（请直接如实播报，不要修改物体名称）：\(content)")
+                        return
+                    }
+                }
+                let apiErr = (obj["error"] as? [String: Any])?["message"] as? String ?? "HTTP \(httpCode)"
+                self.analyzeImageCascade(jpegData: jpegData, question: question, models: models, idx: idx + 1, lastErr: "\(modelName): \(apiErr)", completion: completion)
+                return
             }
+            let netErr = err?.localizedDescription ?? "HTTP \(httpCode)"
+            self.analyzeImageCascade(jpegData: jpegData, question: question, models: models, idx: idx + 1, lastErr: "\(modelName): \(netErr)", completion: completion)
         }.resume()
     }
 

@@ -97,7 +97,7 @@ final class NavigationManager: NSObject, ObservableObject {
     }
 
     // MARK: - 规划真实马路路线并开启后台导航
-    func startNavigation(to item: MKMapItem) {
+    func startNavigation(to item: MKMapItem, completion: ((Bool, String) -> Void)? = nil) {
         requestAlwaysForBackgroundNav()
         destinationName = item.name ?? "目的地"
         destinationCoord = item.placemark.coordinate
@@ -115,7 +115,9 @@ final class NavigationManager: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 guard let route = resp?.routes.first else {
-                    self.statusNote = "路线规划失败：\(err?.localizedDescription ?? "请确认已开启定位")"
+                    let msg = "路线规划失败：\(err?.localizedDescription ?? "请确认已开启定位")"
+                    self.statusNote = msg
+                    completion?(false, msg)
                     return
                 }
                 self.activeSteps = route.steps.filter { !$0.instructions.isEmpty }
@@ -124,12 +126,16 @@ final class NavigationManager: NSObject, ObservableObject {
                 self.routeCoords = Self.extractCoords(from: route.polyline)
                 self.isNavigating = true
                 self.statusNote = "已开启后台导航，锁屏放兜里照样推眼镜小屏！"
-                self.updateNavigationProgress(forcePush: true)
+                self.updateNavigationProgress(forcePush: true, routeOverride: route)
+
+                let name = item.name ?? self.destinationName
+                let reply = "已为你开启\(self.travelMode.rawValue)导航前往\(name)，当前全程约\(self.totalRemainText)，预计需要\(self.etaText)，前方\(self.nextDistText)\(self.nextActionText)，已实时同步到眼镜小屏。"
+                completion?(true, reply)
             }
         }
     }
 
-    /// 供「达达 AI」语音直接一句话发起导航
+    /// 供「达达 AI」语音直接一句话发起导航（等路线算完返回真实距离与耗时！）
     func startVoiceNavigation(query: String, completion: @escaping (String) -> Void) {
         searchDestination(query) { [weak self] items in
             guard let self = self else { return }
@@ -137,10 +143,18 @@ final class NavigationManager: NSObject, ObservableObject {
                 completion("没有找到「\(query)」，请说一个更具体的地名。")
                 return
             }
-            self.startNavigation(to: first)
-            let name = first.name ?? query
-            completion("已为你开启\(self.travelMode.rawValue)导航前往\(name)，转向和车速会实时推送到眼镜小屏。")
+            self.startNavigation(to: first) { _, summary in
+                completion(summary)
+            }
         }
+    }
+
+    /// 供「达达 AI」实时读取当前导航的真实剩余距离、预计时间与下一路口（严禁 AI 瞎猜时间！）
+    func liveNavigationStatusSummary() -> String {
+        guard isNavigating else {
+            return "当前没有正在进行的导航。"
+        }
+        return "当前正在\(travelMode.rawValue)导航前往「\(destinationName)」：实际剩余距离 \(totalRemainText)，预计只需 \(etaText)，下一路口：前方 \(nextDistText)\(nextActionText)，当前车速 \(speedKmh)公里每小时。请务必直接报出这里的真实时间和距离，严禁修改或估算其他时间！"
     }
 
     func stopNavigation() {
@@ -161,14 +175,20 @@ final class NavigationManager: NSObject, ObservableObject {
     }
 
     // MARK: - 实时进度计算 + 推眼镜 OLED 像素微地图
-    private func updateNavigationProgress(forcePush: Bool) {
+    private func updateNavigationProgress(forcePush: Bool, routeOverride: MKRoute? = nil) {
         guard isNavigating, let loc = currentLocation, let dest = destinationCoord else { return }
 
-        let totalDist = Int(loc.distance(from: CLLocation(latitude: dest.latitude, longitude: dest.longitude)))
+        let totalDist: Int
+        let etaMin: Int
+        if let route = routeOverride, route.distance > 0 {
+            totalDist = Int(round(route.distance))
+            etaMin = max(1, Int(round(route.expectedTravelTime / 60.0)))
+        } else {
+            totalDist = Int(loc.distance(from: CLLocation(latitude: dest.latitude, longitude: dest.longitude)))
+            let avgSpeedMps: Double = (travelMode == .driving) ? max(6.0, loc.speed > 2 ? loc.speed : 8.5) : 1.3
+            etaMin = max(1, Int(ceil(Double(totalDist) / avgSpeedMps / 60.0)))
+        }
         totalRemainText = Self.formatDist(totalDist)
-
-        let avgSpeedMps: Double = (travelMode == .driving) ? max(6.0, loc.speed > 2 ? loc.speed : 8.5) : 1.3
-        let etaMin = max(1, Int(ceil(Double(totalDist) / avgSpeedMps / 60.0)))
         etaText = "\(etaMin)分钟"
 
         if totalDist < 25 {
