@@ -76,8 +76,9 @@ struct SettingsViewTab: View {
                         }
                         Spacer()
                         Button("立即推天气上屏") {
-                            voice.syncWeatherToGlasses()
-                            toastMsg = "已向眼镜小屏推送最新定位天气！"
+                            ble.pushCurrentTime()
+                            voice.syncWeatherToGlasses(showOnScreen: true)
+                            toastMsg = "已蓝牙对时并推送最新天气到眼镜小屏！"
                         }
                     }
                 }

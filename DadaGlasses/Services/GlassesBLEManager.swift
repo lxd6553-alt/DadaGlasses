@@ -189,10 +189,16 @@ final class GlassesBLEManager: NSObject, ObservableObject {
         sendCommand("STAT:\(batPct)|5G|\(steps)|\(hasSms ? 1 : 0)|\(wxFlag)|\(muted ? 1 : 0)")
     }
 
-    func pushWeather(city: String, temp: Int, minT: Int, maxT: Int, condZh: String, humidity: Int, rainProb: Int, wmo: Int) {
+    func pushCurrentTime() {
+        let epoch = Int(Date().timeIntervalSince1970)
+        sendCommand("TIME:\(epoch)")
+    }
+
+    func pushWeather(city: String, temp: Int, minT: Int, maxT: Int, condZh: String, humidity: Int, rainProb: Int, wmo: Int, showOnScreen: Bool = false) {
         let cleanCity = city.replacingOccurrences(of: "|", with: "").replacingOccurrences(of: "市", with: "")
         let cleanCond = condZh.replacingOccurrences(of: "|", with: "")
-        sendCommand("WX:\(cleanCity)|\(temp)|\(minT)|\(maxT)|\(cleanCond)|\(humidity)|\(rainProb)|\(wmo)")
+        let prefix = showOnScreen ? "WX_SHOW:" : "WX:"
+        sendCommand("\(prefix)\(cleanCity)|\(temp)|\(minT)|\(maxT)|\(cleanCond)|\(humidity)|\(rainProb)|\(wmo)")
     }
 
     func pushRide(plate: String, car: String, eta: String, pickup: String) {
@@ -257,6 +263,7 @@ final class GlassesBLEManager: NSObject, ObservableObject {
     private func startPeriodicStatusSync() {
         statusTimer?.invalidate()
         statusTimer = Timer.scheduledTimer(withTimeInterval: 45.0, repeats: true) { [weak self] _ in
+            self?.pushCurrentTime()
             self?.pushStatus()
         }
     }
@@ -337,17 +344,20 @@ extension GlassesBLEManager: CBPeripheralDelegate {
         if writeChar != nil {
             isConnected = true
             statusText = "AI-Glasses 已直连"
-            // 连上后自动同步 IP、关闭板载旧 VAD、同步电量、同步未读微信、并触发 iPhone 推送实时天气！
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            // 连上后立即蓝牙对时（零 Wi-Fi 立刻显示大时钟与日期！）、同步 IP、关闭旧 VAD、同步电量、同步未读微信、推天气
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                self?.pushCurrentTime()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
                 self?.sendCommand("IP?")
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
                 self?.sendCommand("AUTO:0")
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.15) { [weak self] in
                 self?.pushStatus()
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.55) { [weak self] in
                 self?.sendCommand("WX_SYNC?")
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in

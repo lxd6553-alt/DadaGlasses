@@ -585,9 +585,9 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
         必须严格遵守以下规则：
         1. 用自然、简短、像真人朋友一样的中文口语回答，每次尽量控制在 2～3 句话内，不要念任何 Markdown 符号。
         2. 问时间/日期/星期几 -> 必须调用 get_current_time 工具。
-        3. 问天气/温度/下不下雨 -> 必须调用 get_weather 工具（会自动同步更新眼镜小屏）。
+        3. 问天气/温度/下不下雨 -> 必须调用 get_weather 工具（会自动同步并把眼镜小屏切到天气页）。
         4. 用户让你看看前面/眼前是什么、识别物体、读文字、翻译菜单 -> 必须调用 look_with_glasses 工具打开前置摄像头抓拍识别！
-        5. 用户说拍照、开始录像、停止录像、放大/缩小镜头、设任意倒计时（哪怕 2 秒！换算成秒传给 timer_sec）、切歌（下一首/上一首/暂停播放）、切眼镜页面 -> 必须调用 control_glasses 工具！
+        5. 用户说「打开拍照模式 / 打开相机 / 切到相机界面 / 打开天气页 / 回首页时钟 / 打开音乐页」-> 调用 control_glasses(action="page", value="camera/weather/status/music") 切换眼镜界面！只有用户明确说「拍张照 / 拍照 / 咔嚓」时才调用 control_glasses(action="photo", value="ok")！设任意倒计时（哪怕 2 秒！换算成秒传给 timer_sec）、开始/停止录像、放大/缩小镜头、切歌（下一首/上一首/暂停播放）也调用 control_glasses！
         6. 用户问有多少条未读微信、谁发微信了 -> 必须调用 get_unread_wechat 工具！
         7. 用户说导航去某地或结束导航 -> 调用 start_navigation 工具。
         8. 【科学常数与合法权威资料查阅铁律】：
@@ -945,7 +945,7 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
 
         case "get_weather":
             let requestedCity = (args["location"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            fetchLiveWeather(cityName: requestedCity, pushToGlasses: true) { summary in
+            fetchLiveWeather(cityName: requestedCity, pushToGlasses: true, showOnScreen: true) { summary in
                 finishTool(summary)
             }
 
@@ -1177,22 +1177,22 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
         }
     }
 
-    func syncWeatherToGlasses() {
-        fetchLiveWeather(cityName: "", pushToGlasses: true) { [weak self] summary in
+    func syncWeatherToGlasses(showOnScreen: Bool = false) {
+        fetchLiveWeather(cityName: "", pushToGlasses: true, showOnScreen: showOnScreen) { [weak self] summary in
             DispatchQueue.main.async {
                 self?.lastWeatherSummary = summary
             }
         }
     }
 
-    private func fetchLiveWeather(cityName: String, pushToGlasses: Bool, completion: @escaping (String) -> Void) {
+    private func fetchLiveWeather(cityName: String, pushToGlasses: Bool, showOnScreen: Bool = false, completion: @escaping (String) -> Void) {
         let localCity = nav?.currentCity ?? "南宁市"
         let useGps = cityName.isEmpty || localCity.contains(cityName) || cityName.contains(localCity.replacingOccurrences(of: "市", with: ""))
 
         if useGps {
             let lat = nav?.currentLocation?.coordinate.latitude ?? 22.8170
             let lon = nav?.currentLocation?.coordinate.longitude ?? 108.3665
-            queryOpenMeteo(lat: lat, lon: lon, label: localCity, pushToGlasses: pushToGlasses, completion: completion)
+            queryOpenMeteo(lat: lat, lon: lon, label: localCity, pushToGlasses: pushToGlasses, showOnScreen: showOnScreen, completion: completion)
             return
         }
 
@@ -1209,15 +1209,15 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
                   let first = results.first,
                   let lat = first["latitude"] as? Double,
                   let lon = first["longitude"] as? Double else {
-                self?.queryWttrFallback(city: cityName, pushToGlasses: pushToGlasses, completion: completion)
+                self?.queryWttrFallback(city: cityName, pushToGlasses: pushToGlasses, showOnScreen: showOnScreen, completion: completion)
                 return
             }
             let name = first["name"] as? String ?? cityName
-            self.queryOpenMeteo(lat: lat, lon: lon, label: name, pushToGlasses: pushToGlasses, completion: completion)
+            self.queryOpenMeteo(lat: lat, lon: lon, label: name, pushToGlasses: pushToGlasses, showOnScreen: showOnScreen, completion: completion)
         }.resume()
     }
 
-    private func queryOpenMeteo(lat: Double, lon: Double, label: String, pushToGlasses: Bool, completion: @escaping (String) -> Void) {
+    private func queryOpenMeteo(lat: Double, lon: Double, label: String, pushToGlasses: Bool, showOnScreen: Bool = false, completion: @escaping (String) -> Void) {
         let urlStr = "https://api.open-meteo.com/v1/forecast?latitude=\(lat)&longitude=\(lon)&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=Asia%2FShanghai&forecast_days=2"
         guard let url = URL(string: urlStr) else { completion("天气服务不可用"); return }
 
@@ -1226,7 +1226,7 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let cur = obj["current"] as? [String: Any],
                   let daily = obj["daily"] as? [String: Any] else {
-                self?.queryWttrFallback(city: label, pushToGlasses: pushToGlasses, completion: completion)
+                self?.queryWttrFallback(city: label, pushToGlasses: pushToGlasses, showOnScreen: showOnScreen, completion: completion)
                 return
             }
             let temp = cur["temperature_2m"] as? Double ?? 0
@@ -1255,7 +1255,8 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
                         condZh: cond,
                         humidity: humInt,
                         rainProb: rain,
-                        wmo: code
+                        wmo: code,
+                        showOnScreen: showOnScreen
                     )
                 }
             }
@@ -1265,7 +1266,7 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
         }.resume()
     }
 
-    private func queryWttrFallback(city: String, pushToGlasses: Bool, completion: @escaping (String) -> Void) {
+    private func queryWttrFallback(city: String, pushToGlasses: Bool, showOnScreen: Bool = false, completion: @escaping (String) -> Void) {
         let q = city.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "Nanning"
         guard let url = URL(string: "https://wttr.in/\(q)?format=j1&lang=zh") else {
             completion("实时天气拉取失败，请检查手机网络")
@@ -1297,7 +1298,8 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
                         condZh: String(cond.prefix(4)),
                         humidity: hum,
                         rainProb: cond.contains("雨") ? 70 : 10,
-                        wmo: cond.contains("雨") ? 61 : (cond.contains("晴") ? 0 : 2)
+                        wmo: cond.contains("雨") ? 61 : (cond.contains("晴") ? 0 : 2),
+                        showOnScreen: showOnScreen
                     )
                 }
             }
