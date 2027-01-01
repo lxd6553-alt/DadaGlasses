@@ -21,6 +21,15 @@ struct DadaGlassesApp: App {
                     ble.onIpUpdated = { newIp in
                         settings.glassesIp = newIp
                     }
+                    ble.onAiWake = {
+                        voice.wakeFromExternalTrigger()
+                    }
+                    ble.onTimerDone = {
+                        voice.playTimerDoneAlert()
+                    }
+                    ble.onConnectedReady = {
+                        voice.syncWeatherToGlasses()
+                    }
                     nav.attachBLE(ble)
                     voice.attach(settings: settings, ble: ble, nav: nav)
                     ble.startAutoConnect()
@@ -44,11 +53,32 @@ final class AppSettings: ObservableObject {
     @Published var modelName: String {
         didSet { UserDefaults.standard.set(modelName, forKey: "dada_model_name") }
     }
+    @Published var wakeWordEnabled: Bool {
+        didSet { UserDefaults.standard.set(wakeWordEnabled, forKey: "dada_wake_word_on") }
+    }
+    @Published var autoSleepSeconds: Int {
+        didSet { UserDefaults.standard.set(autoSleepSeconds, forKey: "dada_auto_sleep_sec") }
+    }
+    @Published var sleepOnScreenLock: Bool {
+        didSet { UserDefaults.standard.set(sleepOnScreenLock, forKey: "dada_sleep_on_lock") }
+    }
 
     init() {
         self.dashscopeApiKey = UserDefaults.standard.string(forKey: "dada_dashscope_key") ?? ""
-        self.voiceName = UserDefaults.standard.string(forKey: "dada_voice_name") ?? "Cherry"
+        self.voiceName = UserDefaults.standard.string(forKey: "dada_voice_name") ?? "Serena"
         self.glassesIp = UserDefaults.standard.string(forKey: "dada_glasses_ip") ?? ""
         self.modelName = UserDefaults.standard.string(forKey: "dada_model_name") ?? "qwen3.8-omni-flash-realtime"
+        if UserDefaults.standard.object(forKey: "dada_wake_word_on") == nil {
+            self.wakeWordEnabled = true
+        } else {
+            self.wakeWordEnabled = UserDefaults.standard.bool(forKey: "dada_wake_word_on")
+        }
+        let savedSleep = UserDefaults.standard.integer(forKey: "dada_auto_sleep_sec")
+        self.autoSleepSeconds = (UserDefaults.standard.object(forKey: "dada_auto_sleep_sec") == nil) ? 15 : savedSleep
+        if UserDefaults.standard.object(forKey: "dada_sleep_on_lock") == nil {
+            self.sleepOnScreenLock = true
+        } else {
+            self.sleepOnScreenLock = UserDefaults.standard.bool(forKey: "dada_sleep_on_lock")
+        }
     }
 }

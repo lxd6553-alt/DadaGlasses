@@ -3,7 +3,14 @@ import Combine
 import CoreBluetooth
 import UIKit
 
-/// 达达 AI 眼镜 CoreBluetooth 自动直连 & 断线秒重连引擎
+struct WechatUnreadRecord: Identifiable, Equatable {
+    let id: UInt32
+    let sender: String
+    let preview: String
+    let receivedAt: Date
+}
+
+/// 达达 AI 眼镜 CoreBluetooth 全自动直连 + 灵动岛指令 + 未读微信同步引擎
 final class GlassesBLEManager: NSObject, ObservableObject {
     static let serviceUUID = CBUUID(string: "6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
     static let writeUUID   = CBUUID(string: "6E400002-B5A3-F393-E0A9-E50E24DCCA9E")
@@ -14,12 +21,16 @@ final class GlassesBLEManager: NSObject, ObservableObject {
     @Published var statusText = "等待连接 AI-Glasses..."
     @Published var lastReply = ""
     @Published var glassesIp = ""
-    @Published var currentPage = 2
+    @Published var currentPage = 4
     @Published var camZoomIdx = 0
     @Published var camRecording = false
+    @Published var unreadWechats: [WechatUnreadRecord] = []
 
     var onIpUpdated: ((String) -> Void)?
     var onCameraAction: ((String) -> Void)?
+    var onAiWake: (() -> Void)?
+    var onTimerDone: (() -> Void)?
+    var onConnectedReady: (() -> Void)?
 
     private var central: CBCentralManager!
     private var peripheral: CBPeripheral?
@@ -28,6 +39,7 @@ final class GlassesBLEManager: NSObject, ObservableObject {
     private var writeQueue: [Data] = []
     private var isFlushing = false
     private var statusTimer: Timer?
+    private var scanPollTimer: Timer?
 
     override init() {
         super.init()
@@ -44,6 +56,7 @@ final class GlassesBLEManager: NSObject, ObservableObject {
 
     func manualReconnect() {
         autoReconnect = true
+        stopScanPoll()
         if let p = peripheral {
             central.cancelPeripheralConnection(p)
         }
@@ -55,6 +68,7 @@ final class GlassesBLEManager: NSObject, ObservableObject {
 
     func disconnect() {
         autoReconnect = false
+        stopScanPoll()
         statusTimer?.invalidate()
         statusTimer = nil
         if let p = peripheral {
@@ -67,6 +81,11 @@ final class GlassesBLEManager: NSObject, ObservableObject {
         statusText = "已手动断开"
     }
 
+    private func stopScanPoll() {
+        scanPollTimer?.invalidate()
+        scanPollTimer = nil
+    }
+
     private func beginScan() {
         guard central.state == .poweredOn else {
             statusText = "请开启 iPhone 蓝牙"
@@ -74,16 +93,34 @@ final class GlassesBLEManager: NSObject, ObservableObject {
         }
         isScanning = true
         statusText = "正在自动搜索 AI-Glasses..."
-        // 同时检索已连接/已配对设备 + 广播扫描
+
+        // 1. 立刻检索已被 iOS 系统蓝牙连上的 AI-Glasses（ANCS 配对后设备不再广播，必须走此通道！）
+        if tryAttachAlreadyConnected() { return }
+
+        // 2. 同时开启广播扫描 + 每 3 秒轮询一次系统已连接列表，做到真正的零手动点击全自动回连！
+        central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+        stopScanPoll()
+        scanPollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            guard let self = self, self.autoReconnect, !self.isConnected else {
+                self?.stopScanPoll()
+                return
+            }
+            _ = self.tryAttachAlreadyConnected()
+        }
+    }
+
+    @discardableResult
+    private func tryAttachAlreadyConnected() -> Bool {
         let known = central.retrieveConnectedPeripherals(withServices: [Self.serviceUUID])
         if let first = known.first {
             connectPeripheral(first)
-            return
+            return true
         }
-        central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+        return false
     }
 
     private func connectPeripheral(_ p: CBPeripheral) {
+        stopScanPoll()
         central.stopScan()
         isScanning = false
         peripheral = p
@@ -124,15 +161,19 @@ final class GlassesBLEManager: NSObject, ObservableObject {
         sendNext()
     }
 
-    // MARK: - 眼镜 HUD 快捷指令
+    // MARK: - 眼镜 HUD 灵动岛快捷指令
     func switchPage(_ page: Int) {
-        let clamped = max(0, min(6, page))
+        let clamped = max(0, min(7, page))
         currentPage = clamped
         sendCommand("P:\(clamped)")
     }
 
     func pushNavigation(dir: Int, dist: String, action: String, eta: String, speedKmh: Int) {
         sendCommand("N:\(dir)|\(dist)|\(action)|\(eta)|\(speedKmh)")
+    }
+
+    func pushNavOff() {
+        sendCommand("N:OFF")
     }
 
     func pushMiniMap(ux: Int, uy: Int, points: [(Int, Int)]) {
@@ -144,21 +185,65 @@ final class GlassesBLEManager: NSObject, ObservableObject {
     func pushStatus(steps: Int = 0, hasSms: Bool = false, hasWechat: Bool = false, muted: Bool = false) {
         let rawBat = UIDevice.current.batteryLevel
         let batPct = rawBat >= 0 ? Int(round(rawBat * 100)) : 85
-        sendCommand("STAT:\(batPct)|5G|\(steps)|\(hasSms ? 1 : 0)|\(hasWechat ? 1 : 0)|\(muted ? 1 : 0)")
+        let wxFlag = (hasWechat || !unreadWechats.isEmpty) ? 1 : 0
+        sendCommand("STAT:\(batPct)|5G|\(steps)|\(hasSms ? 1 : 0)|\(wxFlag)|\(muted ? 1 : 0)")
+    }
+
+    func pushWeather(city: String, temp: Int, minT: Int, maxT: Int, condZh: String, humidity: Int, rainProb: Int, wmo: Int) {
+        let cleanCity = city.replacingOccurrences(of: "|", with: "").replacingOccurrences(of: "市", with: "")
+        let cleanCond = condZh.replacingOccurrences(of: "|", with: "")
+        sendCommand("WX:\(cleanCity)|\(temp)|\(minT)|\(maxT)|\(cleanCond)|\(humidity)|\(rainProb)|\(wmo)")
     }
 
     func pushRide(plate: String, car: String, eta: String, pickup: String) {
         sendCommand("RIDE:\(plate)|\(car)|\(eta)|\(pickup)")
     }
 
+    func pushRideOff() {
+        sendCommand("RIDE:OFF")
+    }
+
+    func pushTicket(train: String, dep: String, gate: String, seat: String) {
+        sendCommand("T:\(train)|\(dep)|\(gate)|\(seat)")
+    }
+
+    func pushTicketOff() {
+        sendCommand("T:OFF")
+    }
+
     func pushTimer(minutes: Int) {
-        sendCommand("D:\(max(0, minutes))")
+        pushTimerSeconds(max(0, minutes) * 60)
+    }
+
+    func pushTimerSeconds(_ seconds: Int) {
+        sendCommand("DS:\(max(0, seconds))")
+    }
+
+    func pushSnapOk() {
+        sendCommand("SNAP_OK")
+    }
+
+    func pushLooking() {
+        sendCommand("LOOKING")
+    }
+
+    func pushToast(line1: String, line2: String) {
+        sendCommand("TOAST:\(line1)|\(line2)")
+    }
+
+    func controlMusic(_ action: String) {
+        sendCommand("MUSIC:\(action)")
     }
 
     func setCameraZoom(index: Int) {
         let clamped = max(0, min(4, index))
         camZoomIdx = clamped
         sendCommand("ZOOM:\(clamped)")
+    }
+
+    func setCameraRecording(_ start: Bool) {
+        camRecording = start
+        sendCommand(start ? "REC:1" : "REC:0")
     }
 
     func setCameraRotation(vFlip: Int, hMirror: Int) {
@@ -183,6 +268,7 @@ extension GlassesBLEManager: CBCentralManagerDelegate {
         case .poweredOn:
             if autoReconnect && !isConnected { beginScan() }
         case .poweredOff:
+            stopScanPoll()
             isConnected = false
             isScanning = false
             statusText = "手机蓝牙未开启"
@@ -251,15 +337,21 @@ extension GlassesBLEManager: CBPeripheralDelegate {
         if writeChar != nil {
             isConnected = true
             statusText = "AI-Glasses 已直连"
-            // 连上后立即同步眼镜 IP、关闭旧版眼镜端免按唤醒（改由 iPhone 原生 App 全双工接管！）、同步状态
+            // 连上后自动同步 IP、关闭板载旧 VAD、同步电量、同步未读微信、并触发 iPhone 推送实时天气！
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
                 self?.sendCommand("IP?")
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
-                self?.sendCommand("AUTO:0") // 省电！由 iPhone 原生 App 直接收蓝牙板硅麦
+                self?.sendCommand("AUTO:0")
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) { [weak self] in
                 self?.pushStatus()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                self?.sendCommand("WX_SYNC?")
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                self?.onConnectedReady?()
             }
             startPeriodicStatusSync()
         }
@@ -280,7 +372,7 @@ extension GlassesBLEManager: CBPeripheralDelegate {
             glassesIp = ip
             onIpUpdated?(ip)
         } else if txt.hasPrefix("PAGE ") {
-            if let p = Int(txt.dropFirst(5).trimmingCharacters(in: .whitespaces)), (0...6).contains(p) {
+            if let p = Int(txt.dropFirst(5).trimmingCharacters(in: .whitespaces)), (0...7).contains(p) {
                 currentPage = p
             }
         } else if txt.hasPrefix("CAM_STATE:") {
@@ -293,6 +385,33 @@ extension GlassesBLEManager: CBPeripheralDelegate {
         } else if txt.hasPrefix("CAM_ACT:") {
             let act = String(txt.dropFirst(8)).trimmingCharacters(in: .whitespaces)
             onCameraAction?(act)
+        } else if txt == "AI_WAKE" {
+            onAiWake?()
+        } else if txt == "TIMER_DONE" {
+            onTimerDone?()
+        } else if txt == "WX_CLR" {
+            unreadWechats.removeAll()
+        } else if txt.hasPrefix("WX_ADD:") {
+            let payload = String(txt.dropFirst(7))
+            let parts = payload.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
+            if parts.count >= 3, let uid = UInt32(parts[0]) {
+                let item = WechatUnreadRecord(
+                    id: uid,
+                    sender: String(parts[1]),
+                    preview: String(parts[2]),
+                    receivedAt: Date()
+                )
+                if let idx = unreadWechats.firstIndex(where: { $0.id == uid }) {
+                    unreadWechats[idx] = item
+                } else {
+                    unreadWechats.append(item)
+                    if unreadWechats.count > 12 { unreadWechats.removeFirst() }
+                }
+            }
+        } else if txt.hasPrefix("WX_DEL:") {
+            if let uid = UInt32(txt.dropFirst(7).trimmingCharacters(in: .whitespaces)) {
+                unreadWechats.removeAll(where: { $0.id == uid })
+            }
         }
     }
 }

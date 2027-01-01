@@ -157,6 +157,7 @@ final class NavigationManager: NSObject, ObservableObject {
         etaText = "--"
         statusNote = "导航已结束"
         locationManager.allowsBackgroundLocationUpdates = false
+        ble?.pushNavOff()
     }
 
     // MARK: - 实时进度计算 + 推眼镜 OLED 像素微地图

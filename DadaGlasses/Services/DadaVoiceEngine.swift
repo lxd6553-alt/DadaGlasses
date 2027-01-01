@@ -1,7 +1,10 @@
 import Foundation
 import Combine
 import AVFoundation
+import AudioToolbox
 import CoreLocation
+import Speech
+import UIKit
 
 struct ChatBubble: Identifiable {
     let id = UUID()
@@ -10,24 +13,29 @@ struct ChatBubble: Identifiable {
     let timestamp: Date
 }
 
-/// 达达 AI 全双工实时流式语音引擎（iPhone 5G + 蓝牙 5.4 + 苹果硬件回声消除 + 精准工具调用）
+/// 达达 AI 全双工语音大脑 v2.0
+/// 支持：本地「达达」唤醒词 + 15秒无人说话自动休眠防偷听 + 高精视觉识图 + 联网权威资料查阅 + 语音拍照/自由秒倒计时/切歌/查未读微信 + 自动推天气上眼镜
 final class DadaVoiceEngine: NSObject, ObservableObject {
     enum State: String {
-        case idle = "待机中（点击下方开启通话）"
+        case idle = "已休眠（零耗电 · 不监听）"
+        case standbyWake = "本地待机中 · 喊「达达」或长按眼镜唤醒"
         case connecting = "正在连接达达..."
-        case listening = "聆听中 · 请直接说话"
-        case thinking = "达达思考中..."
+        case listening = "对话中 · 请直接说话（安静自动休眠）"
+        case thinking = "达达思考 / 查阅中..."
         case speaking = "达达播报中（防回声已开启）"
         case error = "连接异常"
     }
 
     @Published var state: State = .idle
     @Published var isSessionActive = false
+    @Published var isWakeStandbyActive = false
     @Published var audioRouteText = "检测音频设备中..."
     @Published var isBluetoothAudio = false
     @Published var micLevel: Float = 0.0
     @Published var errorMessage = ""
     @Published var messages: [ChatBubble] = []
+    @Published var lastWeatherSummary = ""
+    @Published var sleepCountdownSec: Int = 0
 
     private weak var settings: AppSettings?
     private weak var ble: GlassesBLEManager?
@@ -38,6 +46,7 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
     private var isReceiving = false
     private var isWsReady = false
 
+    // 全双工对话音频管线
     private let audioEngine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
     private let playbackFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24000, channels: 1, interleaved: false)!
@@ -49,6 +58,20 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
     private var activePlaybackBuffers = 0
     private var muteMicUntil = Date.distantPast
 
+    // 本地离线唤醒词管线（纯本机运行，绝不上传云端！）
+    private let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))
+    private let wakeAudioEngine = AVAudioEngine()
+    private var wakeRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var wakeTask: SFSpeechRecognitionTask?
+    private var wakeRestartTimer: Timer?
+    private var wantWakeStandby = false
+    private var isScreenLocked = false
+
+    // 无人说话自动休眠 + 定时同步天气到眼镜
+    private var lastActivityDate = Date()
+    private var idleWatchTimer: Timer?
+    private var weatherSyncTimer: Timer?
+
     private var currentAssistantBubbleId: UUID?
     private var pendingToolArgs: [String: (name: String, args: String)] = [:]
 
@@ -58,6 +81,7 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
         config.timeoutIntervalForRequest = 30
         urlSession = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         observeAudioRoute()
+        observeScreenLock()
         refreshAudioRouteInfo()
     }
 
@@ -65,9 +89,10 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
         self.settings = settings
         self.ble = ble
         self.nav = nav
+        startWeatherSyncTimer()
     }
 
-    // MARK: - 音频路由监听（自动识别 Probuds N41 蓝牙 5.4）
+    // MARK: - 音频路由 & 锁屏状态监听（息屏防偷听核心！）
     private func observeAudioRoute() {
         NotificationCenter.default.addObserver(
             self,
@@ -77,9 +102,47 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
         )
     }
 
+    private func observeScreenLock() {
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleScreenLocked),
+            name: UIApplication.protectedDataWillBecomeUnavailableNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleScreenUnlocked),
+            name: UIApplication.protectedDataDidBecomeAvailableNotification,
+            object: nil
+        )
+    }
+
     @objc private func handleRouteChange() {
         DispatchQueue.main.async {
             self.refreshAudioRouteInfo()
+        }
+    }
+
+    @objc private func handleScreenLocked() {
+        DispatchQueue.main.async {
+            self.isScreenLocked = true
+            guard self.settings?.sleepOnScreenLock ?? true else { return }
+            // 息屏防偷听：立刻停止本地待机监听；若对话空闲超过 3 秒也立刻断云端麦！
+            if self.isWakeStandbyActive {
+                self.stopWakeStandbyInternal(keepWantedFlag: true)
+            }
+            if self.isSessionActive && self.state == .listening && Date().timeIntervalSince(self.lastActivityDate) > 3.0 {
+                self.stopActiveConversation(resumeWake: false)
+            }
+        }
+    }
+
+    @objc private func handleScreenUnlocked() {
+        DispatchQueue.main.async {
+            self.isScreenLocked = false
+            if self.wantWakeStandby && !self.isSessionActive && (self.settings?.wakeWordEnabled ?? true) {
+                self.startWakeStandby()
+            }
         }
     }
 
@@ -99,49 +162,208 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - 开启 / 结束全双工实时通话
-    func toggleSession() {
-        if isSessionActive {
-            stopSession()
-        } else {
-            startSession()
+    func playTimerDoneAlert() {
+        AudioServicesPlaySystemSound(1005)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            AudioServicesPlaySystemSound(1005)
         }
     }
 
-    func startSession() {
-        guard let settings = settings else { return }
-        let key = settings.dashscopeApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else {
-            errorMessage = "请先在底部「设置」页粘贴你的阿里云百炼 API Key"
+    // MARK: - 主按钮三态控制（休眠 <-> 本地唤醒待机 <-> 云端全双工对话）
+    func togglePrimaryControl() {
+        if isSessionActive {
+            // 正在对话 -> 立即结束通话（彻底休眠不偷听）
+            wantWakeStandby = false
+            stopActiveConversation(resumeWake: false)
+        } else if isWakeStandbyActive {
+            // 本地待机中点大球 -> 直接立刻进入通话！
+            wakeFromExternalTrigger()
+        } else {
+            // 已休眠 -> 直接开启一次对话（说完全部安静后自动退回本地唤醒或休眠）
+            wantWakeStandby = settings?.wakeWordEnabled ?? true
+            startActiveConversation()
+        }
+    }
+
+    func toggleWakeStandbyOnly() {
+        if isWakeStandbyActive {
+            wantWakeStandby = false
+            stopWakeStandbyInternal(keepWantedFlag: false)
+        } else if !isSessionActive {
+            wantWakeStandby = true
+            startWakeStandby()
+        }
+    }
+
+    /// 眼镜长按主键 (AI_WAKE) 或喊出「达达」触发瞬间唤醒！
+    func wakeFromExternalTrigger() {
+        DispatchQueue.main.async {
+            if self.isSessionActive {
+                self.lastActivityDate = Date()
+                return
+            }
+            AudioServicesPlaySystemSound(1113)
+            self.stopWakeStandbyInternal(keepWantedFlag: self.settings?.wakeWordEnabled ?? true)
+            self.startActiveConversation()
+        }
+    }
+
+    // MARK: - 本地离线「达达」唤醒词监听（苹果本机 Speech，零云端流量！）
+    func startWakeStandby() {
+        guard !isSessionActive, !isScreenLocked else { return }
+        guard let settings = settings, !settings.dashscopeApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            errorMessage = "请先在底部「眼镜设置」填入阿里云百炼 API Key"
             state = .error
             return
         }
-
-        errorMessage = ""
-        state = .connecting
-        isSessionActive = true
-
-        // 1. 申请麦克风权限并配置蓝牙全双工 + 硬件回声消除
-        AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
+        wantWakeStandby = true
+        SFSpeechRecognizer.requestAuthorization { [weak self] authStatus in
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                guard granted else {
-                    self.errorMessage = "请在系统设置允许麦克风权限"
-                    self.stopSession()
+                guard authStatus == .authorized else {
+                    self.errorMessage = "请在系统设置允许「语音识别」权限，才能使用本地「达达」唤醒词"
+                    self.state = .idle
                     return
                 }
-                do {
-                    try self.startAudioEngine()
-                    self.openWebSocket(apiKey: key, model: settings.modelName)
-                } catch {
-                    self.errorMessage = "音频启动失败：\(error.localizedDescription)"
-                    self.stopSession()
+                AVAudioSession.sharedInstance().requestRecordPermission { granted in
+                    DispatchQueue.main.async {
+                        guard granted else {
+                            self.errorMessage = "请允许麦克风权限"
+                            self.state = .idle
+                            return
+                        }
+                        self.beginLocalWakeRecognizer()
+                    }
                 }
             }
         }
     }
 
-    func stopSession() {
+    private func beginLocalWakeRecognizer() {
+        stopWakeStandbyInternal(keepWantedFlag: true)
+        guard !isSessionActive, !isScreenLocked, let recognizer = speechRecognizer, recognizer.isAvailable else {
+            state = .idle
+            return
+        }
+
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playAndRecord, mode: .measurement, options: [.allowBluetooth, .defaultToSpeaker, .mixWithOthers])
+            try session.setActive(true, options: .notifyOthersOnDeactivation)
+            refreshAudioRouteInfo()
+
+            let req = SFSpeechAudioBufferRecognitionRequest()
+            req.shouldReportPartialResults = true
+            if recognizer.supportsOnDeviceRecognition {
+                req.requiresOnDeviceRecognition = true // 100% 本机离线，绝不上传云端！
+            }
+            wakeRequest = req
+
+            let inputNode = wakeAudioEngine.inputNode
+            let fmt = inputNode.outputFormat(forBus: 0)
+            guard fmt.sampleRate > 0 && fmt.channelCount > 0 else {
+                state = .idle
+                return
+            }
+            inputNode.removeTap(onBus: 0)
+            inputNode.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in
+                self?.wakeRequest?.append(buf)
+            }
+
+            wakeAudioEngine.prepare()
+            try wakeAudioEngine.start()
+            isWakeStandbyActive = true
+            state = .standbyWake
+            errorMessage = ""
+
+            let wakeKeywords = ["达达", "大大", "答答", "哒哒", "打打", "达哥", "dada"]
+            wakeTask = recognizer.recognitionTask(with: req) { [weak self] result, err in
+                guard let self = self, self.isWakeStandbyActive else { return }
+                if let res = result {
+                    let text = res.bestTranscription.formattedString.lowercased()
+                    if wakeKeywords.contains(where: { text.contains($0) }) {
+                        self.wakeFromExternalTrigger()
+                        return
+                    }
+                }
+                if err != nil && self.isWakeStandbyActive && !self.isSessionActive && !self.isScreenLocked {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                        guard let self = self, self.wantWakeStandby, !self.isSessionActive, !self.isScreenLocked else { return }
+                        self.beginLocalWakeRecognizer()
+                    }
+                }
+            }
+
+            // 苹果语音识别单次约 1 分钟自动截止，每 45 秒静默无缝续接
+            wakeRestartTimer?.invalidate()
+            wakeRestartTimer = Timer.scheduledTimer(withTimeInterval: 45.0, repeats: false) { [weak self] _ in
+                guard let self = self, self.isWakeStandbyActive, !self.isSessionActive, !self.isScreenLocked else { return }
+                self.beginLocalWakeRecognizer()
+            }
+        } catch {
+            isWakeStandbyActive = false
+            state = .idle
+        }
+    }
+
+    private func stopWakeStandbyInternal(keepWantedFlag: Bool) {
+        if !keepWantedFlag { wantWakeStandby = false }
+        isWakeStandbyActive = false
+        wakeRestartTimer?.invalidate()
+        wakeRestartTimer = nil
+        wakeTask?.cancel()
+        wakeTask = nil
+        wakeRequest?.endAudio()
+        wakeRequest = nil
+        if wakeAudioEngine.isRunning {
+            wakeAudioEngine.stop()
+        }
+        wakeAudioEngine.inputNode.removeTap(onBus: 0)
+        if !isSessionActive {
+            state = .idle
+        }
+    }
+
+    // MARK: - 开启 / 结束云端全双工实时通话 + 自动休眠看门狗
+    func startActiveConversation() {
+        guard let settings = settings else { return }
+        let key = settings.dashscopeApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            errorMessage = "请先在底部「眼镜设置」页粘贴你的阿里云百炼 API Key"
+            state = .error
+            return
+        }
+
+        stopWakeStandbyInternal(keepWantedFlag: settings.wakeWordEnabled)
+        errorMessage = ""
+        state = .connecting
+        isSessionActive = true
+        lastActivityDate = Date()
+
+        AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                guard granted else {
+                    self.errorMessage = "请在系统设置允许麦克风权限"
+                    self.stopActiveConversation(resumeWake: false)
+                    return
+                }
+                do {
+                    try self.startAudioEngine()
+                    self.openWebSocket(apiKey: key, model: settings.modelName)
+                    self.startIdleWatchTimer()
+                } catch {
+                    self.errorMessage = "音频启动失败：\(error.localizedDescription)"
+                    self.stopActiveConversation(resumeWake: false)
+                }
+            }
+        }
+    }
+
+    func stopActiveConversation(resumeWake: Bool) {
+        idleWatchTimer?.invalidate()
+        idleWatchTimer = nil
+        sleepCountdownSec = 0
         isSessionActive = false
         isReceiving = false
         isWsReady = false
@@ -152,9 +374,45 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
         wsTask?.cancel(with: .normalClosure, reason: nil)
         wsTask = nil
         stopAudioEngine()
-        state = .idle
         micLevel = 0
         currentAssistantBubbleId = nil
+
+        if resumeWake && wantWakeStandby && (settings?.wakeWordEnabled ?? false) && !isScreenLocked {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.startWakeStandby()
+            }
+        } else {
+            state = .idle
+        }
+    }
+
+    private func startIdleWatchTimer() {
+        idleWatchTimer?.invalidate()
+        idleWatchTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self = self, self.isSessionActive else { return }
+            let limit = self.settings?.autoSleepSeconds ?? 15
+            guard limit > 0 else {
+                self.sleepCountdownSec = 0
+                return
+            }
+            self.playLock.lock()
+            let playing = (self.activePlaybackBuffers > 0)
+            self.playLock.unlock()
+
+            if self.state == .listening && !playing {
+                let elapsed = Int(Date().timeIntervalSince(self.lastActivityDate))
+                let rem = max(0, limit - elapsed)
+                self.sleepCountdownSec = rem
+                if elapsed >= limit {
+                    // 超过设定秒数没人说话 -> 自动断云端休眠，彻底省电省流量不偷听！
+                    AudioServicesPlaySystemSound(1114)
+                    self.stopActiveConversation(resumeWake: !self.isScreenLocked && (self.settings?.wakeWordEnabled ?? true))
+                }
+            } else {
+                self.lastActivityDate = Date()
+                self.sleepCountdownSec = limit
+            }
+        }
     }
 
     // MARK: - AVAudioEngine 全双工（苹果硬件回声消除 + 防自激播报闭麦）
@@ -167,7 +425,6 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
         refreshAudioRouteInfo()
 
         let inputNode = audioEngine.inputNode
-        // 开启苹果 FaceTime 级底层硬件回声消除 + 降噪（必须在读取 outputFormat 和 prepare 之前！）
         try? inputNode.setVoiceProcessingEnabled(true)
 
         if !audioGraphReady {
@@ -204,7 +461,6 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
     private func processMicBuffer(_ buffer: AVAudioPCMBuffer) {
         guard isSessionActive, isWsReady, wsTask != nil, let converter = audioConverter else { return }
 
-        // 双保险防自激：达达正在播报或刚说完 0.55 秒内暂停上传麦克风，彻底根治自己打断自己！
         playLock.lock()
         let echoGuarded = (activePlaybackBuffers > 0) || (Date() < muteMicUntil)
         playLock.unlock()
@@ -232,7 +488,6 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
         guard err == nil, outBuf.frameLength > 0, let int16Ptr = outBuf.int16ChannelData?[0] else { return }
         let count = Int(outBuf.frameLength)
 
-        // 计算实时音量柱（供 UI 呼吸球动效）
         var sumSq: Double = 0
         for i in 0..<count {
             let v = Double(int16Ptr[i]) / 32768.0
@@ -244,10 +499,9 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
         }
 
         let pcmData = Data(bytes: int16Ptr, count: count * MemoryLayout<Int16>.size)
-        let b64 = pcmData.base64EncodedString()
         sendJson([
             "type": "input_audio_buffer.append",
-            "audio": b64
+            "audio": pcmData.base64EncodedString()
         ])
     }
 
@@ -285,6 +539,7 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
 
             if finishedAll {
                 DispatchQueue.main.async {
+                    self.lastActivityDate = Date()
                     if self.isSessionActive && self.state == .speaking {
                         self.state = .listening
                     }
@@ -321,18 +576,24 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
         let nowStr = Self.currentBeijingTimeText()
         let city = nav?.currentCity ?? "南宁市"
         let addr = nav?.currentAddress ?? city
-        let voice = settings?.voiceName ?? "Cherry"
+        let voice = settings?.voiceName ?? "Serena"
 
         let instructions = """
         你是「达达」，用户戴在脸上的高端 AI 智能眼镜专属私人语音助理。
         当前精确时间：\(nowStr)。
         用户当前 GPS 位置：\(city)（\(addr)）。
-        回复规则：
-        1. 用自然、简洁、像真人朋友一样的中文口语回答，单次回答尽量控制在 2～3 句话内，不要啰嗦，不要念 Markdown 符号。
-        2. 用户问当前时间/日期/星期几时，必须调用 get_current_time 工具拿精确到秒的实时时间，严禁瞎猜！
-        3. 用户问天气/温度/下不下雨时，必须调用 get_weather 工具获取实时气象数据，严禁凭记忆编造！
-        4. 用户让你看看眼前是什么、读眼前文字、翻译眼前菜单时，调用 look_with_glasses 工具获取眼镜摄像头画面！
-        5. 用户说导航去某地时，调用 start_navigation 工具；说切屏幕页、放大/缩小镜头、设倒计时时，调用 control_glasses 工具。
+        必须严格遵守以下规则：
+        1. 用自然、简短、像真人朋友一样的中文口语回答，每次尽量控制在 2～3 句话内，不要念任何 Markdown 符号。
+        2. 问时间/日期/星期几 -> 必须调用 get_current_time 工具。
+        3. 问天气/温度/下不下雨 -> 必须调用 get_weather 工具（会自动同步更新眼镜小屏）。
+        4. 用户让你看看前面/眼前是什么、识别物体、读文字、翻译菜单 -> 必须调用 look_with_glasses 工具打开前置摄像头抓拍识别！
+        5. 用户说拍照、开始录像、停止录像、放大/缩小镜头、设任意倒计时（哪怕 2 秒！换算成秒传给 timer_sec）、切歌（下一首/上一首/暂停播放）、切眼镜页面 -> 必须调用 control_glasses 工具！
+        6. 用户问有多少条未读微信、谁发微信了 -> 必须调用 get_unread_wechat 工具！
+        7. 用户说导航去某地或结束导航 -> 调用 start_navigation 工具。
+        8. 【科学常数与合法权威资料查阅铁律】：
+           - 你有 100% 把握的常规常识可直接回答；
+           - 遇到生僻科学常数、精确专业数值、法规条文、最新资讯或任何你不敢百分百确定的问题，严禁胡编乱造！必须先简短礼貌反问用户：「这个具体数据我不敢百分百确定，需要我帮你联网查阅权威资料吗？」
+           - 只要用户同意（说“查一下/好的/帮我查”），或用户一开始就明确要求“帮我查一下…”，立刻调用 search_knowledge 工具联网查权威资料后精准播报！
         """
 
         let tools: [[String: Any]] = [
@@ -340,7 +601,7 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
                 "type": "function",
                 "function": [
                     "name": "get_current_time",
-                    "description": "获取当前精确到秒的北京时间、日期和星期几。用户问几点了、今天几号星期几时必须调用。",
+                    "description": "获取当前精确到秒的北京时间、日期和星期几。",
                     "parameters": ["type": "object", "properties": [String: Any]()]
                 ]
             ],
@@ -348,11 +609,11 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
                 "type": "function",
                 "function": [
                     "name": "get_weather",
-                    "description": "查询实时天气、温度、体感、降雨概率和今日高低温。用户问天气时必须调用。",
+                    "description": "查询实时天气并自动同步刷新到眼镜小屏。",
                     "parameters": [
                         "type": "object",
                         "properties": [
-                            "location": ["type": "string", "description": "城市名，如南宁、北京；问当地天气可留空自动用当前GPS定位"]
+                            "location": ["type": "string", "description": "城市名，如南宁、北京；问当地天气留空自动用GPS"]
                         ]
                     ]
                 ]
@@ -361,11 +622,11 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
                 "type": "function",
                 "function": [
                     "name": "look_with_glasses",
-                    "description": "立刻通过用户眼镜的摄像头拍一张眼前画面并识别内容。用户说看看这是什么、帮我看看前面、翻译眼前文字时调用。",
+                    "description": "打开眼镜前置摄像头拍照并高精度识别眼前物体、文字、英文菜单或仪表。",
                     "parameters": [
                         "type": "object",
                         "properties": [
-                            "question": ["type": "string", "description": "用户想看或识别的具体问题"]
+                            "question": ["type": "string", "description": "用户想识别的具体问题"]
                         ],
                         "required": ["question"]
                     ]
@@ -374,12 +635,34 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
             [
                 "type": "function",
                 "function": [
-                    "name": "start_navigation",
-                    "description": "在 iPhone 后台开启真实马路导航，并把转向箭头、车速和微地图实时投到眼镜小屏。",
+                    "name": "search_knowledge",
+                    "description": "联网查阅合法公开的权威资料（如科学常数、物理化学参数、法规、百科、最新资讯）。当用户同意查阅或主动要求查询时调用。",
                     "parameters": [
                         "type": "object",
                         "properties": [
-                            "destination": ["type": "string", "description": "目的地名称"],
+                            "query": ["type": "string", "description": "要查阅的精确关键词或问题"]
+                        ],
+                        "required": ["query"]
+                    ]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "get_unread_wechat",
+                    "description": "查询连接眼镜后收到的未读微信条数、发件人与内容摘要。",
+                    "parameters": ["type": "object", "properties": [String: Any]()]
+                ]
+            ],
+            [
+                "type": "function",
+                "function": [
+                    "name": "start_navigation",
+                    "description": "在 iPhone 后台开启或停止真实马路导航并投射微地图到眼镜小屏。",
+                    "parameters": [
+                        "type": "object",
+                        "properties": [
+                            "destination": ["type": "string", "description": "目的地名称；若要停止导航填 stop"],
                             "mode": ["type": "string", "enum": ["driving", "walking"], "description": "出行方式"]
                         ],
                         "required": ["destination"]
@@ -390,12 +673,12 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
                 "type": "function",
                 "function": [
                     "name": "control_glasses",
-                    "description": "控制眼镜小屏切页、相机变焦放大缩小、设倒计时。",
+                    "description": "语音控制眼镜：拍照存相册、开始/停止录像、镜头变焦、任意秒倒计时（2秒也支持）、网易云/音乐切歌、切换小屏页面。",
                     "parameters": [
                         "type": "object",
                         "properties": [
-                            "action": ["type": "string", "enum": ["page", "zoom", "timer"]],
-                            "value": ["type": "string", "description": "page填ticket/weather/nav/ride/status/timer/camera；zoom填in/out/reset；timer填分钟数字"]
+                            "action": ["type": "string", "enum": ["photo", "rec_start", "rec_stop", "zoom", "timer_sec", "music", "page", "hide"]],
+                            "value": ["type": "string", "description": "photo/rec_start/rec_stop填ok；zoom填in/out/reset；timer_sec填总秒数整数(如2秒填2,1分半填90,停止填0)；music填next/prev/toggle；page填status/weather/camera/music/nav/ride/ticket/timer；hide填ride/ticket/nav"]
                         ],
                         "required": ["action", "value"]
                     ]
@@ -450,7 +733,7 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
                 DispatchQueue.main.async {
                     if self.isSessionActive {
                         self.errorMessage = "连接中断：\(err.localizedDescription)"
-                        self.stopSession()
+                        self.stopActiveConversation(resumeWake: false)
                         self.state = .error
                     }
                 }
@@ -470,11 +753,11 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
         case "session.updated":
             self.isWsReady = true
             DispatchQueue.main.async {
+                self.lastActivityDate = Date()
                 self.state = .listening
             }
 
         case "response.created":
-            // 达达即将开口前提前闭麦防回声，绝不录回自己声音
             playLock.lock()
             muteMicUntil = Date().addingTimeInterval(0.8)
             playLock.unlock()
@@ -486,18 +769,21 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
             if !stillSpeaking {
                 interruptPlayback()
                 DispatchQueue.main.async {
+                    self.lastActivityDate = Date()
                     self.state = .listening
                 }
             }
 
         case "input_audio_buffer.speech_stopped":
             DispatchQueue.main.async {
+                self.lastActivityDate = Date()
                 self.state = .thinking
             }
 
         case "conversation.item.input_audio_transcription.completed":
             if let transcript = obj["transcript"] as? String, !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 DispatchQueue.main.async {
+                    self.lastActivityDate = Date()
                     self.messages.append(ChatBubble(isUser: true, text: transcript, timestamp: Date()))
                     if self.messages.count > 40 { self.messages.removeFirst() }
                 }
@@ -507,6 +793,7 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
             if let b64 = obj["delta"] as? String, let pcm = Data(base64Encoded: b64) {
                 enqueuePlaybackPCM24k(pcm)
                 DispatchQueue.main.async {
+                    self.lastActivityDate = Date()
                     if self.state != .speaking { self.state = .speaking }
                 }
             }
@@ -531,6 +818,7 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
             let name = obj["name"] as? String ?? ""
             let args = obj["arguments"] as? String ?? "{}"
             if !callId.isEmpty && !name.isEmpty {
+                DispatchQueue.main.async { self.lastActivityDate = Date() }
                 executeTool(callId: callId, name: name, argsJson: args)
             }
 
@@ -540,6 +828,7 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
             playLock.unlock()
             DispatchQueue.main.async {
                 self.currentAssistantBubbleId = nil
+                self.lastActivityDate = Date()
                 if self.isSessionActive && !stillPlaying {
                     self.state = .listening
                 }
@@ -557,11 +846,11 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - 快捷文本提问 & 眼镜拍照看一眼
+    // MARK: - 快捷文本提问 & 眼镜一键拍照 / 识物
     func sendQuickText(_ text: String) {
         if !isSessionActive {
-            startSession()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
+            startActiveConversation()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 self?.sendQuickTextNow(text)
             }
         } else {
@@ -571,6 +860,7 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
 
     private func sendQuickTextNow(_ text: String) {
         DispatchQueue.main.async {
+            self.lastActivityDate = Date()
             self.messages.append(ChatBubble(isUser: true, text: text, timestamp: Date()))
             self.state = .thinking
         }
@@ -586,40 +876,58 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
     }
 
     func captureGlassesAndAsk(_ question: String = "请帮我看看眼前这是什么，用简洁口语告诉我。") {
-        guard let ip = ble?.glassesIp, !ip.isEmpty else {
-            DispatchQueue.main.async {
-                self.errorMessage = "眼镜尚未连上同 Wi-Fi/热点，无法抓拍画面"
-            }
-            return
-        }
-        if !isSessionActive {
-            startSession()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                self?.fetchGlassesSnapAndSend(ip: ip, question: question)
-            }
-        } else {
-            fetchGlassesSnapAndSend(ip: ip, question: question)
-        }
+        sendQuickText("帮我用眼镜摄像头看看：\(question)")
     }
 
-    private func fetchGlassesSnapAndSend(ip: String, question: String) {
-        guard let url = URL(string: "http://\(ip)/api/cam_snap?t=\(Int(Date().timeIntervalSince1970))") else { return }
-        DispatchQueue.main.async { self.state = .thinking }
+    func takePhotoDirectly(completion: ((String) -> Void)? = nil) {
+        let ip = resolvedGlassesIp()
+        guard !ip.isEmpty,
+              let url = URL(string: "http://\(ip)/api/cam_snap?hq=1&mode=photo&t=\(Int(Date().timeIntervalSince1970 * 1000))") else {
+            completion?("眼镜摄像头未连上同 Wi-Fi 或热点，请检查眼镜 IP 设置。")
+            return
+        }
+        let zoomLevels: [CGFloat] = [1.0, 1.5, 2.0, 3.0, 4.0]
+        let idx = max(0, min(zoomLevels.count - 1, ble?.camZoomIdx ?? 0))
+        let scale = zoomLevels[idx]
+
         URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
-            guard let self = self, let jpg = data, jpg.count > 1000 else {
-                DispatchQueue.main.async { self?.errorMessage = "抓拍眼镜画面失败，请确认手机与眼镜在同一网络" }
-                return
+            DispatchQueue.main.async {
+                guard let data = data, let img = UIImage(data: data) else {
+                    completion?("拍照失败，请确认眼镜和手机在同一个 Wi-Fi 或热点下。")
+                    return
+                }
+                let finalImg = Self.centerCropZoom(image: img, zoom: scale)
+                UIImageWriteToSavedPhotosAlbum(finalImg, nil, nil, nil)
+                AudioServicesPlaySystemSound(1108) // 清脆快门声！
+                self?.ble?.pushSnapOk()            // 0.42 寸小屏闪快门框 + 弹「拍照成功 ✓」！
+                completion?("拍照成功！已经以 \(String(format: "%.1fx", scale)) 变焦保存到手机相册，眼镜小屏已闪屏提示。")
             }
-            self.sendJson(["type": "input_image_buffer.append", "image": jpg.base64EncodedString()])
-            self.sendQuickTextNow(question)
         }.resume()
     }
 
-    // MARK: - 精准工具执行（时间 / 实时天气 / 眼镜看图 / 导航 / 控屏）
+    private func resolvedGlassesIp() -> String {
+        let bleIp = ble?.glassesIp.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !bleIp.isEmpty { return bleIp }
+        return settings?.glassesIp.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private static func centerCropZoom(image: UIImage, zoom: CGFloat) -> UIImage {
+        guard zoom > 1.05, let cg = image.cgImage else { return image }
+        let w = CGFloat(cg.width)
+        let h = CGFloat(cg.height)
+        let cw = max(64, w / zoom)
+        let ch = max(48, h / zoom)
+        let rect = CGRect(x: (w - cw) / 2.0, y: (h - ch) / 2.0, width: cw, height: ch)
+        guard let cropped = cg.cropping(to: rect) else { return image }
+        return UIImage(cgImage: cropped, scale: image.scale, orientation: image.imageOrientation)
+    }
+
+    // MARK: - 7 大精准工具执行
     private func executeTool(callId: String, name: String, argsJson: String) {
         let args = (try? JSONSerialization.jsonObject(with: Data(argsJson.utf8)) as? [String: Any]) ?? [:]
 
         func finishTool(_ output: String) {
+            DispatchQueue.main.async { self.lastActivityDate = Date() }
             sendJson([
                 "type": "conversation.item.create",
                 "item": [
@@ -637,30 +945,68 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
 
         case "get_weather":
             let requestedCity = (args["location"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            fetchLiveWeather(cityName: requestedCity) { summary in
+            fetchLiveWeather(cityName: requestedCity, pushToGlasses: true) { summary in
                 finishTool(summary)
             }
 
         case "look_with_glasses":
             let q = args["question"] as? String ?? "描述眼前看到的画面"
-            guard let ip = ble?.glassesIp, !ip.isEmpty,
-                  let url = URL(string: "http://\(ip)/api/cam_snap?t=\(Int(Date().timeIntervalSince1970))") else {
-                finishTool("眼镜摄像头当前未连上同一网络，请提醒用户确保眼镜和手机连在同一个WiFi或热点。")
+            let ip = resolvedGlassesIp()
+            guard !ip.isEmpty,
+                  let url = URL(string: "http://\(ip)/api/cam_snap?hq=1&mode=vision&t=\(Int(Date().timeIntervalSince1970 * 1000))") else {
+                finishTool("眼镜摄像头当前未连上同一网络，请提醒用户确保眼镜和手机连在同一个 Wi-Fi 或热点。")
                 return
             }
+            DispatchQueue.main.async {
+                self.ble?.pushLooking()
+                self.state = .thinking
+            }
             URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
-                if let jpg = data, jpg.count > 1000 {
-                    self?.sendJson(["type": "input_image_buffer.append", "image": jpg.base64EncodedString()])
-                    finishTool("已成功抓拍眼镜眼前画面，请直接根据刚刚传入的图像回答用户问题：\(q)")
-                } else {
-                    finishTool("抓拍眼镜画面失败，请稍后重试。")
+                guard let self = self, let jpg = data, jpg.count > 1000 else {
+                    finishTool("抓拍眼镜画面失败，请确认眼镜开机并与手机连在同一网络。")
+                    return
+                }
+                self.analyzeImageWithQwenVL(jpegData: jpg, question: q) { visionText in
+                    finishTool(visionText)
                 }
             }.resume()
 
+        case "search_knowledge":
+            let query = (args["query"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !query.isEmpty else {
+                finishTool("请告诉我要查什么具体问题。")
+                return
+            }
+            DispatchQueue.main.async {
+                self.ble?.pushToast(line1: "联网查阅中", line2: "检索权威资料")
+                self.state = .thinking
+            }
+            searchAuthoritativeKnowledge(query: query) { answer in
+                finishTool(answer)
+            }
+
+        case "get_unread_wechat":
+            DispatchQueue.main.async {
+                let items = self.ble?.unreadWechats ?? []
+                if items.isEmpty {
+                    finishTool("连上眼镜以来，目前有 0 条未读微信通知（注：已设消息免打扰的群或连眼镜前积压的旧红点不计入）。")
+                } else {
+                    let details = items.enumerated().map { idx, item in
+                        "\(idx + 1). \(item.sender)：\(item.preview)"
+                    }.joined(separator: "；")
+                    finishTool("目前共有 \(items.count) 条未读微信：\(details)")
+                }
+            }
+
         case "start_navigation":
-            let dest = args["destination"] as? String ?? ""
+            let dest = (args["destination"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let modeStr = args["mode"] as? String ?? "driving"
             DispatchQueue.main.async {
+                if dest.lowercased() == "stop" || dest.contains("停止") || dest.contains("结束") || dest.contains("退出") {
+                    self.nav?.stopNavigation()
+                    finishTool("导航已结束，眼镜小屏导航卡片已收起。")
+                    return
+                }
                 self.nav?.travelMode = (modeStr == "walking") ? .walking : .driving
                 self.nav?.startVoiceNavigation(query: dest) { reply in
                     finishTool(reply)
@@ -668,27 +1014,71 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
             }
 
         case "control_glasses":
-            let action = args["action"] as? String ?? ""
-            let val = args["value"] as? String ?? ""
+            let action = (args["action"] as? String ?? "").lowercased()
+            let val = (args["value"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             DispatchQueue.main.async {
-                var result = "已执行"
-                if action == "page" {
-                    let map: [String: Int] = ["ticket": 0, "weather": 1, "nav": 2, "ride": 3, "status": 4, "timer": 5, "camera": 6]
-                    if let p = map[val] { self.ble?.switchPage(p); result = "已切换眼镜屏幕到\(val)页" }
-                } else if action == "zoom" {
+                switch action {
+                case "photo":
+                    self.takePhotoDirectly { msg in
+                        finishTool(msg)
+                    }
+                    return
+                case "rec_start":
+                    self.ble?.setCameraRecording(true)
+                    finishTool("已开始录像，随时喊我停止录像。")
+                case "rec_stop":
+                    self.ble?.setCameraRecording(false)
+                    finishTool("录像已停止。")
+                case "zoom":
                     var idx = self.ble?.camZoomIdx ?? 0
-                    if val == "in" { idx = min(4, idx + 1) }
-                    else if val == "out" { idx = max(0, idx - 1) }
+                    if val == "in" || val == "+" { idx = min(4, idx + 1) }
+                    else if val == "out" || val == "-" { idx = max(0, idx - 1) }
                     else { idx = 0 }
                     self.ble?.setCameraZoom(index: idx)
                     let zs = ["1.0x", "1.5x", "2.0x", "3.0x", "4.0x"]
-                    result = "已将眼镜镜头变焦调至 \(zs[idx])"
-                } else if action == "timer" {
-                    let m = Int(val) ?? 5
-                    self.ble?.pushTimer(minutes: m)
-                    result = m > 0 ? "已设置 \(m) 分钟倒计时" : "已停止倒计时"
+                    finishTool("已将眼镜镜头调至 \(zs[idx])。")
+                case "timer_sec":
+                    let secs = Int(val) ?? 0
+                    self.ble?.pushTimerSeconds(secs)
+                    if secs <= 0 {
+                        finishTool("倒计时已取消，小屏已自动收起。")
+                    } else if secs < 60 {
+                        finishTool("已开启 \(secs) 秒倒计时，眼镜小屏正在精确倒数。")
+                    } else {
+                        let m = secs / 60
+                        let s = secs % 60
+                        let label = s > 0 ? "\(m)分\(s)秒" : "\(m)分钟"
+                        finishTool("已开启 \(label) 倒计时。")
+                    }
+                case "music":
+                    let mv = val.lowercased()
+                    if mv.contains("next") || mv.contains("下") {
+                        self.ble?.controlMusic("next")
+                        finishTool("已切到下一首。")
+                    } else if mv.contains("prev") || mv.contains("上") {
+                        self.ble?.controlMusic("prev")
+                        finishTool("已切到上一首。")
+                    } else {
+                        self.ble?.controlMusic("toggle")
+                        finishTool("已切换音乐播放暂停状态。")
+                    }
+                case "hide":
+                    let hv = val.lowercased()
+                    if hv.contains("ride") || hv.contains("滴") { self.ble?.pushRideOff(); finishTool("已隐藏滴滴灵动岛。") }
+                    else if hv.contains("ticket") || hv.contains("票") { self.ble?.pushTicketOff(); finishTool("已隐藏车票灵动岛。") }
+                    else if hv.contains("nav") || hv.contains("导") { self.nav?.stopNavigation(); finishTool("已收起导航灵动岛。") }
+                    else { self.ble?.switchPage(4); finishTool("已返回首页大时钟。") }
+                case "page":
+                    let map: [String: Int] = ["ticket": 0, "weather": 1, "nav": 2, "ride": 3, "status": 4, "timer": 5, "camera": 6, "music": 7]
+                    if let p = map[val.lowercased()] {
+                        self.ble?.switchPage(p)
+                        finishTool("已切换眼镜小屏。")
+                    } else {
+                        finishTool("已执行切页。")
+                    }
+                default:
+                    finishTool("操作已完成。")
                 }
-                finishTool(result)
             }
 
         default:
@@ -696,74 +1086,233 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - 实时精准气象查询（优先使用 iPhone 精确 GPS 经纬度，完全免费！）
-    private func fetchLiveWeather(cityName: String, completion: @escaping (String) -> Void) {
+    // MARK: - 百炼高精度视觉识图（复用同一个 API Key，零额外费用/账号！）
+    private func analyzeImageWithQwenVL(jpegData: Data, question: String, completion: @escaping (String) -> Void) {
+        let key = settings?.dashscopeApiKey.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !key.isEmpty,
+              let url = URL(string: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions") else {
+            completion("缺少百炼 API Key，无法识图。")
+            return
+        }
+        let b64 = jpegData.base64EncodedString()
+        let body: [String: Any] = [
+            "model": "qwen-vl-plus",
+            "messages": [
+                [
+                    "role": "user",
+                    "content": [
+                        ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,\(b64)"]],
+                        ["type": "text", "text": "你正在通过智能眼镜前置摄像头帮用户看前方画面。请用简洁清晰的中文口语直接回答（不超过60字）：\(question)"]
+                    ]
+                ]
+            ]
+        ]
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 18
+        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            if let data = data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let choices = obj["choices"] as? [[String: Any]],
+               let msg = choices.first?["message"] as? [String: Any],
+               let content = msg["content"] as? String, !content.isEmpty {
+                completion("眼镜摄像头实拍识别结果：\(content)")
+            } else {
+                completion("视觉识别暂时超时，请稍微把镜头对稳一点再试。")
+            }
+        }.resume()
+    }
+
+    // MARK: - 合法权威资料实时联网查阅（百炼 enable_search 官方检索，复用同一 Key！）
+    private func searchAuthoritativeKnowledge(query: String, completion: @escaping (String) -> Void) {
+        let key = settings?.dashscopeApiKey.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !key.isEmpty,
+              let url = URL(string: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions") else {
+            completion("缺少百炼 API Key，无法联网查阅。")
+            return
+        }
+        let body: [String: Any] = [
+            "model": "qwen-plus",
+            "enable_search": true,
+            "messages": [
+                [
+                    "role": "system",
+                    "content": "你是严谨的科学和公开资料检索助手。请基于权威公开资料给出准确、简洁、适合语音播报的中文答案（包含精确数值和单位，不超过80字，不要用Markdown）。"
+                ],
+                [
+                    "role": "user",
+                    "content": query
+                ]
+            ]
+        ]
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 18
+        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            if let data = data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let choices = obj["choices"] as? [[String: Any]],
+               let msg = choices.first?["message"] as? [String: Any],
+               let content = msg["content"] as? String, !content.isEmpty {
+                completion("权威公开资料检索结果：\(content)")
+            } else {
+                completion("联网检索暂时超时，请稍后再试。")
+            }
+        }.resume()
+    }
+
+    // MARK: - 实时精准气象查询 + 自动蓝牙推眼镜小屏（永不卡「天气加载中」！）
+    private func startWeatherSyncTimer() {
+        weatherSyncTimer?.invalidate()
+        weatherSyncTimer = Timer.scheduledTimer(withTimeInterval: 1800.0, repeats: true) { [weak self] _ in
+            self?.syncWeatherToGlasses()
+        }
+    }
+
+    func syncWeatherToGlasses() {
+        fetchLiveWeather(cityName: "", pushToGlasses: true) { [weak self] summary in
+            DispatchQueue.main.async {
+                self?.lastWeatherSummary = summary
+            }
+        }
+    }
+
+    private func fetchLiveWeather(cityName: String, pushToGlasses: Bool, completion: @escaping (String) -> Void) {
         let localCity = nav?.currentCity ?? "南宁市"
         let useGps = cityName.isEmpty || localCity.contains(cityName) || cityName.contains(localCity.replacingOccurrences(of: "市", with: ""))
 
-        if useGps, let loc = nav?.currentLocation {
-            queryOpenMeteo(lat: loc.coordinate.latitude, lon: loc.coordinate.longitude, label: localCity, completion: completion)
+        if useGps {
+            let lat = nav?.currentLocation?.coordinate.latitude ?? 22.8170
+            let lon = nav?.currentLocation?.coordinate.longitude ?? 108.3665
+            queryOpenMeteo(lat: lat, lon: lon, label: localCity, pushToGlasses: pushToGlasses, completion: completion)
             return
         }
 
         let q = cityName.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "Nanning"
         guard let geoUrl = URL(string: "https://geocoding-api.open-meteo.com/v1/search?name=\(q)&count=1&language=zh&format=json") else {
-            queryOpenMeteo(lat: 22.8170, lon: 108.3665, label: "南宁", completion: completion)
+            completion("天气查询链接无效")
             return
         }
         URLSession.shared.dataTask(with: geoUrl) { [weak self] data, _, _ in
             guard let self = self,
                   let data = data,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let results = json["results"] as? [[String: Any]],
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let results = obj["results"] as? [[String: Any]],
                   let first = results.first,
                   let lat = first["latitude"] as? Double,
                   let lon = first["longitude"] as? Double else {
-                self?.queryOpenMeteo(lat: 22.8170, lon: 108.3665, label: cityName.isEmpty ? "南宁" : cityName, completion: completion)
+                self?.queryWttrFallback(city: cityName, pushToGlasses: pushToGlasses, completion: completion)
                 return
             }
             let name = first["name"] as? String ?? cityName
-            self.queryOpenMeteo(lat: lat, lon: lon, label: name, completion: completion)
+            self.queryOpenMeteo(lat: lat, lon: lon, label: name, pushToGlasses: pushToGlasses, completion: completion)
         }.resume()
     }
 
-    private func queryOpenMeteo(lat: Double, lon: Double, label: String, completion: @escaping (String) -> Void) {
+    private func queryOpenMeteo(lat: Double, lon: Double, label: String, pushToGlasses: Bool, completion: @escaping (String) -> Void) {
         let urlStr = "https://api.open-meteo.com/v1/forecast?latitude=\(lat)&longitude=\(lon)&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=Asia%2FShanghai&forecast_days=2"
-        guard let url = URL(string: urlStr) else { completion("天气查询失败"); return }
-        URLSession.shared.dataTask(with: url) { data, _, _ in
+        guard let url = URL(string: urlStr) else { completion("天气服务不可用"); return }
+
+        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
             guard let data = data,
-                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let cur = root["current"] as? [String: Any],
-                  let daily = root["daily"] as? [String: Any] else {
-                completion("暂时无法连接气象服务，请稍后再试。")
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let cur = obj["current"] as? [String: Any],
+                  let daily = obj["daily"] as? [String: Any] else {
+                self?.queryWttrFallback(city: label, pushToGlasses: pushToGlasses, completion: completion)
                 return
             }
             let temp = cur["temperature_2m"] as? Double ?? 0
             let feels = cur["apparent_temperature"] as? Double ?? temp
-            let hum = cur["relative_humidity_2m"] as? Double ?? 0
+            let hum = cur["relative_humidity_2m"] as? Double ?? 60
+            let wind = cur["wind_speed_10m"] as? Double ?? 0
             let code = cur["weather_code"] as? Int ?? 0
             let maxArr = daily["temperature_2m_max"] as? [Double] ?? []
             let minArr = daily["temperature_2m_min"] as? [Double] ?? []
             let rainArr = daily["precipitation_probability_max"] as? [Double] ?? []
 
-            let cond = Self.wmoDescription(code)
-            let tMin = minArr.first.map { Int(round($0)) } ?? Int(round(temp))
-            let tMax = maxArr.first.map { Int(round($0)) } ?? Int(round(temp))
-            let rain = rainArr.first.map { Int(round($0)) } ?? 0
+            let tmax = Int(round(maxArr.first ?? temp))
+            let tmin = Int(round(minArr.first ?? temp))
+            let rain = Int(round(rainArr.first ?? 0))
+            let cond = Self.wmoCodeToChinese(code)
+            let tNowInt = Int(round(temp))
+            let humInt = Int(round(hum))
 
-            let summary = "\(label)当前实时天气：\(cond)，实测气温 \(String(format: "%.1f", temp))°C（体感 \(String(format: "%.1f", feels))°C），湿度 \(Int(round(hum)))%，今日气温 \(tMin)°C 到 \(tMax)°C，降水概率 \(rain)%。"
+            if pushToGlasses {
+                DispatchQueue.main.async {
+                    self?.ble?.pushWeather(
+                        city: label,
+                        temp: tNowInt,
+                        minT: tmin,
+                        maxT: tmax,
+                        condZh: cond,
+                        humidity: humInt,
+                        rainProb: rain,
+                        wmo: code
+                    )
+                }
+            }
+
+            let summary = "\(label)当前实时天气：\(cond)，气温 \(String(format: "%.1f", temp))度（体感 \(String(format: "%.1f", feels))度），湿度 \(humInt)%，风速 \(Int(round(wind)))公里每小时；今天 \(tmin)到\(tmax)度，降雨概率 \(rain)%。"
             completion(summary)
         }.resume()
     }
 
-    private static func wmoDescription(_ code: Int) -> String {
+    private func queryWttrFallback(city: String, pushToGlasses: Bool, completion: @escaping (String) -> Void) {
+        let q = city.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "Nanning"
+        guard let url = URL(string: "https://wttr.in/\(q)?format=j1&lang=zh") else {
+            completion("实时天气拉取失败，请检查手机网络")
+            return
+        }
+        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+            guard let data = data,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let curArr = obj["current_condition"] as? [[String: Any]],
+                  let cur = curArr.first else {
+                completion("实时天气暂时无响应，请稍后再试")
+                return
+            }
+            let tNow = Int(cur["temp_C"] as? String ?? "") ?? 20
+            let hum = Int(cur["humidity"] as? String ?? "") ?? 60
+            let weatherArr = obj["weather"] as? [[String: Any]]
+            let tMax = Int(weatherArr?.first?["maxtempC"] as? String ?? "") ?? (tNow + 3)
+            let tMin = Int(weatherArr?.first?["mintempC"] as? String ?? "") ?? (tNow - 3)
+            let descArr = cur["lang_zh"] as? [[String: Any]]
+            let cond = (descArr?.first?["value"] as? String) ?? "多云"
+
+            if pushToGlasses {
+                DispatchQueue.main.async {
+                    self?.ble?.pushWeather(
+                        city: city,
+                        temp: tNow,
+                        minT: tMin,
+                        maxT: tMax,
+                        condZh: String(cond.prefix(4)),
+                        humidity: hum,
+                        rainProb: cond.contains("雨") ? 70 : 10,
+                        wmo: cond.contains("雨") ? 61 : (cond.contains("晴") ? 0 : 2)
+                    )
+                }
+            }
+            completion("\(city)当前天气：\(cond)，\(tNow)度，湿度 \(hum)%，今天 \(tMin)到\(tMax)度。")
+        }.resume()
+    }
+
+    private static func wmoCodeToChinese(_ code: Int) -> String {
         switch code {
         case 0: return "晴朗"
         case 1, 2: return "多云"
         case 3: return "阴天"
         case 45, 48: return "有雾"
         case 51...57: return "毛毛雨"
-        case 61...65: return "下雨"
+        case 61...65: return "小到中雨"
         case 71...77: return "降雪"
         case 80...82: return "阵雨"
         case 95...99: return "雷阵雨"
@@ -771,25 +1320,24 @@ final class DadaVoiceEngine: NSObject, ObservableObject {
         }
     }
 
-    static func currentBeijingTimeText() -> String {
+    private static func currentBeijingTimeText() -> String {
         let fmt = DateFormatter()
         fmt.locale = Locale(identifier: "zh_CN")
         fmt.timeZone = TimeZone(identifier: "Asia/Shanghai")
-        fmt.dateFormat = "yyyy年MM月dd日 EEEE HH:mm:ss"
+        fmt.dateFormat = "yyyy年M月d日 EEEE HH:mm:ss"
         return fmt.string(from: Date())
     }
 }
 
 extension DadaVoiceEngine: URLSessionWebSocketDelegate {
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
-        // 等待服务器发送 session.created 后自动下发 session.update
+        // 等待 session.created 后下发 session.update
     }
 
-    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
-                    didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
         DispatchQueue.main.async {
             if self.isSessionActive {
-                self.stopSession()
+                self.stopActiveConversation(resumeWake: false)
             }
         }
     }

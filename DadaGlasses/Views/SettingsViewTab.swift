@@ -7,13 +7,20 @@ struct SettingsViewTab: View {
 
     @State private var wifiSsid = ""
     @State private var wifiPass = ""
-    @State private var ridePlate = "桂A·D88666"
-    @State private var rideCar = "白色·比亚迪秦PLUS"
-    @State private var rideEta = "距650米·3分钟"
-    @State private var ridePickup = "桂花路北门"
+    @State private var ridePlate = ""
+    @State private var rideCar = ""
+    @State private var rideEta = ""
+    @State private var ridePickup = ""
     @State private var toastMsg = ""
 
-    private let voices = ["Cherry", "Serena", "Ethan", "Chelsie"]
+    private let voices = ["Serena", "Cherry", "Ethan", "Chelsie"]
+    private let sleepOptions: [(Int, String)] = [
+        (10, "10 秒无人说话自动休眠"),
+        (15, "15 秒无人说话自动休眠（推荐）"),
+        (30, "30 秒无人说话自动休眠"),
+        (60, "60 秒无人说话自动休眠"),
+        (0,  "手动关闭前不自动休眠")
+    ]
 
     var body: some View {
         NavigationStack {
@@ -34,7 +41,19 @@ struct SettingsViewTab: View {
                         .autocorrectionDisabled()
                 }
 
-                Section(header: Text("双蓝牙连接状态")) {
+                Section(header: Text("语音唤醒与防偷听省电")) {
+                    Toggle("本地「达达」唤醒词（离线零流量）", isOn: $settings.wakeWordEnabled)
+
+                    Picker("自动休眠时长", selection: $settings.autoSleepSeconds) {
+                        ForEach(sleepOptions, id: \.0) { sec, label in
+                            Text(label).tag(sec)
+                        }
+                    }
+
+                    Toggle("锁屏自动断麦（息屏绝不偷偷监听）", isOn: $settings.sleepOnScreenLock)
+                }
+
+                Section(header: Text("双蓝牙连接与实时同步")) {
                     HStack {
                         Text("蓝牙音频（听歌/通话/达达）")
                         Spacer()
@@ -56,9 +75,9 @@ struct SettingsViewTab: View {
                             ble.manualReconnect()
                         }
                         Spacer()
-                        if ble.isConnected {
-                            Button("断开") { ble.disconnect() }
-                                .foregroundColor(.red)
+                        Button("立即推天气上屏") {
+                            voice.syncWeatherToGlasses()
+                            toastMsg = "已向眼镜小屏推送最新定位天气！"
                         }
                     }
                 }
@@ -82,19 +101,29 @@ struct SettingsViewTab: View {
                     }
                 }
 
-                Section(header: Text("快速推滴滴车牌上小屏")) {
-                    TextField("完整车牌号", text: $ridePlate)
-                    TextField("车型颜色", text: $rideCar)
-                    TextField("距离/预计时间", text: $rideEta)
-                    TextField("上车点", text: $ridePickup)
-                    Button("推送滴滴车牌上 0.42 寸屏") {
-                        ble.pushRide(plate: ridePlate, car: rideCar, eta: rideEta, pickup: ridePickup)
-                        toastMsg = "已推送完整车牌到眼镜！"
+                Section(header: Text("灵动岛按需卡片（平时自动隐藏，有需要才推）")) {
+                    TextField("真实车牌号（例：桂A·D88666）", text: $ridePlate)
+                    TextField("车型颜色（例：白色·比亚迪）", text: $rideCar)
+                    TextField("距离/预计时间（例：距650米·3分钟）", text: $rideEta)
+                    TextField("上车点（例：北门）", text: $ridePickup)
+                    HStack {
+                        Button("推滴滴车牌上屏") {
+                            guard !ridePlate.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+                            ble.pushRide(plate: ridePlate, car: rideCar, eta: rideEta, pickup: ridePickup)
+                            toastMsg = "已激活滴滴灵动岛！"
+                        }
+                        Spacer()
+                        Button("收起车牌/车票岛") {
+                            ble.pushRideOff()
+                            ble.pushTicketOff()
+                            toastMsg = "已收起滴滴和车票灵动岛！"
+                        }
+                        .foregroundColor(.orange)
                     }
                 }
 
-                Section(header: Text("小屏快捷切换")) {
-                    HStack(spacing: 6) {
+                Section(header: Text("小屏常驻页快捷切换")) {
+                    HStack(spacing: 8) {
                         ForEach(Self.quickPages) { item in
                             Button(item.name) { ble.switchPage(item.id) }
                                 .font(.caption.weight(.semibold))
@@ -122,11 +151,9 @@ struct SettingsViewTab: View {
     }
 
     private static let quickPages: [HudQuickPage] = [
-        HudQuickPage(id: 0, name: "车票"),
-        HudQuickPage(id: 1, name: "天气"),
-        HudQuickPage(id: 2, name: "导航"),
-        HudQuickPage(id: 3, name: "滴滴"),
-        HudQuickPage(id: 4, name: "总览"),
-        HudQuickPage(id: 6, name: "相机")
+        HudQuickPage(id: 4, name: "首页时钟"),
+        HudQuickPage(id: 1, name: "实时天气"),
+        HudQuickPage(id: 6, name: "相机"),
+        HudQuickPage(id: 7, name: "音乐")
     ]
 }

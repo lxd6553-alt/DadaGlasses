@@ -195,9 +195,10 @@ struct CameraViewTab: View {
         isLive = false
     }
 
-    private func fetchFrame(hq: Bool, completion: ((UIImage?) -> Void)? = nil) {
+    private func fetchFrame(hq: Bool, mode: String = "", completion: ((UIImage?) -> Void)? = nil) {
         guard !activeIp.isEmpty, (!isFetching || hq) else { return }
-        let suffix = hq ? "?hq=1&t=\(Int(Date().timeIntervalSince1970 * 1000))" : "?t=\(Int(Date().timeIntervalSince1970 * 1000))"
+        var suffix = hq ? "?hq=1&t=\(Int(Date().timeIntervalSince1970 * 1000))" : "?t=\(Int(Date().timeIntervalSince1970 * 1000))"
+        if !mode.isEmpty { suffix += "&mode=\(mode)" }
         guard let url = URL(string: "http://\(activeIp)/api/cam_snap\(suffix)") else { return }
         isFetching = true
         URLSession.shared.dataTask(with: url) { data, _, _ in
@@ -215,14 +216,15 @@ struct CameraViewTab: View {
 
     private func captureAndSaveHQPhoto() {
         statusBanner = "正在抓拍 \(String(format: "%.1fx", zoomScale)) 高清照片..."
-        fetchFrame(hq: true) { img in
+        fetchFrame(hq: true, mode: "photo") { img in
             guard let img = img else {
                 statusBanner = "抓拍失败，请确认眼镜和手机连同一 Wi-Fi/热点"
                 return
             }
             let finalImg = Self.centerCropZoom(image: img, zoom: zoomScale)
             UIImageWriteToSavedPhotosAlbum(finalImg, nil, nil, nil)
-            statusBanner = "已保存 \(String(format: "%.1fx", zoomScale)) 高清照片到 iPhone 相册！"
+            ble.pushSnapOk()
+            statusBanner = "✓ 已保存 \(String(format: "%.1fx", zoomScale)) 高清照片到相册（眼镜已闪屏提示）"
         }
     }
 
