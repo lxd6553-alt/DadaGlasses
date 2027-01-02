@@ -58,6 +58,15 @@
 	<string>用于从局域网/热点获取眼镜摄像头实时取景与高清变焦照片</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>用于将眼镜拍摄的高清变焦照片直接保存到您的 iPhone 相册</string>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>imeituan</string>
+		<string>dianping</string>
+		<string>luckincoffee</string>
+		<string>starbucks</string>
+		<string>eleme</string>
+		<string>weixin</string>
+	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>

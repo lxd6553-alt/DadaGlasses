@@ -13,40 +13,56 @@ struct SettingsViewTab: View {
     @State private var ridePickup = ""
     @State private var toastMsg = ""
 
-    private let voices = ["Serena", "Cherry", "Ethan", "Chelsie"]
-    private let sleepOptions: [(Int, String)] = [
-        (10, "10 秒无人说话自动休眠"),
-        (15, "15 秒无人说话自动休眠（推荐）"),
-        (30, "30 秒无人说话自动休眠"),
-        (60, "60 秒无人说话自动休眠"),
-        (0,  "手动关闭前不自动休眠")
+    private struct SleepOption: Identifiable {
+        let id: Int
+        let label: String
+    }
+
+    private static let sleepOptions: [SleepOption] = [
+        SleepOption(id: 8,  label: "8 秒无声自动进待机（默认推荐）"),
+        SleepOption(id: 10, label: "10 秒无声自动进待机"),
+        SleepOption(id: 15, label: "15 秒无声自动进待机"),
+        SleepOption(id: 30, label: "30 秒无声自动进待机"),
+        SleepOption(id: 0,  label: "手动说「没事了」前不自动待机")
     ]
 
     var body: some View {
         NavigationStack {
             Form {
-                Section(header: Text("达达 AI 大脑配置（存在本机，绝不上传）")) {
+                Section(header: Text("达达 AI 大脑与角色语音（西天取经 4 人组）")) {
                     SecureField("粘贴阿里云百炼 API Key (sk-...)", text: $settings.dashscopeApiKey)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
 
-                    Picker("达达音色", selection: $settings.voiceName) {
-                        ForEach(voices, id: \.self) { v in
-                            Text(v).tag(v)
+                    Picker("AI 角色音色", selection: $settings.personaId) {
+                        ForEach(VoicePersona.all) { p in
+                            Text(p.displayName).tag(p.id)
                         }
                     }
+
+                    TextField("可选：百炼声音复刻自定义音色 ID（留空用上方角色）", text: $settings.customVoiceId)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.footnote)
 
                     TextField("模型名称", text: $settings.modelName)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }
 
-                Section(header: Text("语音唤醒与防偷听省电")) {
+                Section(header: Text("自动开启 · 8秒待机 · 防偷听总开关")) {
+                    Toggle("AI 语音系统总开关（关掉彻底静默零耗电）", isOn: Binding(
+                        get: { settings.systemPowerEnabled },
+                        set: { voice.setSystemPower(enabled: $0) }
+                    ))
+
+                    Toggle("连上眼镜自动开启「达达」唤醒待机", isOn: $settings.autoWakeOnConnect)
+
                     Toggle("本地「达达」唤醒词（离线零流量）", isOn: $settings.wakeWordEnabled)
 
-                    Picker("自动休眠时长", selection: $settings.autoSleepSeconds) {
-                        ForEach(sleepOptions, id: \.0) { sec, label in
-                            Text(label).tag(sec)
+                    Picker("无人说话自动进待机", selection: $settings.autoSleepSeconds) {
+                        ForEach(Self.sleepOptions) { opt in
+                            Text(opt.label).tag(opt.id)
                         }
                     }
 

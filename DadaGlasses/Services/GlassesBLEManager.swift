@@ -237,6 +237,17 @@ final class GlassesBLEManager: NSObject, ObservableObject {
         sendCommand("TOAST:\(line1)|\(line2)")
     }
 
+    func pushTranslation(tag: String, text: String) {
+        let cleanTag = tag.replacingOccurrences(of: "|", with: "")
+        let cleanText = text.replacingOccurrences(of: "|", with: " ").replacingOccurrences(of: "\n", with: " ")
+        let clipped = String(cleanText.prefix(42))
+        sendCommand("TRANS:\(cleanTag)|\(clipped)")
+    }
+
+    func clearTranslation() {
+        sendCommand("TRANS:OFF")
+    }
+
     func controlMusic(_ action: String) {
         sendCommand("MUSIC:\(action)")
     }

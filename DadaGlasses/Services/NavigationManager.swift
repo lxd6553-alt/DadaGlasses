@@ -149,12 +149,64 @@ final class NavigationManager: NSObject, ObservableObject {
         }
     }
 
-    /// 供「达达 AI」实时读取当前导航的真实剩余距离、预计时间与下一路口（严禁 AI 瞎猜时间！）
+    /// 供「达达 AI」实时读取当前导航的真实剩余距离、预计时间与完整逐段左右转路口（绝不说东南西北！）
     func liveNavigationStatusSummary() -> String {
         guard isNavigating else {
             return "当前没有正在进行的导航。"
         }
-        return "当前正在\(travelMode.rawValue)导航前往「\(destinationName)」：实际剩余距离 \(totalRemainText)，预计只需 \(etaText)，下一路口：前方 \(nextDistText)\(nextActionText)，当前车速 \(speedKmh)公里每小时。请务必直接报出这里的真实时间和距离，严禁修改或估算其他时间！"
+        let stepsDesc = detailedRouteStepsText(maxSteps: 6)
+        return """
+        当前正在\(travelMode.rawValue)导航前往「\(destinationName)」：
+        - 实际剩余总距离：\(totalRemainText)，预计需要：\(etaText)
+        - 眼前下一步：前方 \(nextDistText)\(nextActionText)（当前速度 \(speedKmh)公里每小时）
+        - 完整后续逐段路线（仅使用直走/左转/右转/掉头和路名米数，严禁说东南西北！）：
+        \(stepsDesc)
+        """
+    }
+
+    /// 把苹果地图真实算出的每一步转换成自然人性化的「走多少米 -> 左转/右转进哪条路」
+    func detailedRouteStepsText(maxSteps: Int = 6) -> String {
+        guard !activeSteps.isEmpty else {
+            return "前方 \(nextDistText)\(nextActionText)即可到达「\(destinationName)」。"
+        }
+        let start = min(stepIndex, activeSteps.count - 1)
+        let end = min(activeSteps.count, start + maxSteps)
+        var lines: [String] = []
+        for idx in start..<end {
+            let st = activeSteps[idx]
+            let dist = Self.formatDist(Int(round(st.distance)))
+            let cleanInstr = Self.humanizeInstruction(st.instructions)
+            let n = idx - start + 1
+            if st.distance >= 15 {
+                lines.append("第\(n)步：\(cleanInstr)，走大约\(dist)")
+            } else {
+                lines.append("第\(n)步：\(cleanInstr)")
+            }
+        }
+        if end < activeSteps.count {
+            lines.append("后面还有 \(activeSteps.count - end) 个路口到达「\(destinationName)」。")
+        }
+        return lines.joined(separator: "；")
+    }
+
+    /// 供「摄像头看图实景指路」融合眼前街景与真实导航步骤使用
+    func wayfindingContext() -> String {
+        if isNavigating {
+            return "用户正在\(travelMode.rawValue)前往「\(destinationName)」，剩 \(totalRemainText)（约\(etaText)），下一步真实指令：前方 \(nextDistText)\(nextActionText)。完整后续步骤：\(detailedRouteStepsText(maxSteps: 3))"
+        }
+        return "用户当前位于 \(currentCity) \(currentAddress)（未开启特定目的地导航，请结合画面客观指路、说明前方路口、斑马线、标志建筑与行进建议）。"
+    }
+
+    private static func humanizeInstruction(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 去掉令人迷糊的东南西北方位词，改为直觉友好的直行/左右转
+        let compassWords = ["向东北", "向西北", "向东南", "向西南", "往东北", "往西北", "往东南", "往西南",
+                            "向东", "向西", "向南", "向北", "往东", "往西", "往南", "往北",
+                            "朝东", "朝西", "朝南", "朝北"]
+        for w in compassWords {
+            s = s.replacingOccurrences(of: w, with: "向前")
+        }
+        return s.isEmpty ? "向前直走" : s
     }
 
     func stopNavigation() {
